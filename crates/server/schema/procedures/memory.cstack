@@ -8,16 +8,18 @@ part of "../corntchap.cstack"
 /// @param kind Only this kind: note, convention, gotcha, decision, howto or fact.
 /// @param tags Comma-separated tags that must all be present.
 /// @param limit At most this many results (default 20, max 100).
-procedure memoryRecall(project: String, query: String?, kind: String?, tags: String?, limit: Int?): MemoryView[]
+/// @param about Only memories about this: task:PAY-3, repo:<alias>, file:<alias>:<path> (a trailing / is a directory), symbol:<alias>:<qualified name>, or memory:<key> for its neighbours. With a query, the query ranks them.
+/// @param expand Add the memories linked to the best hits, marked via (default true).
+procedure memoryRecall(project: String, query: String?, kind: String?, tags: String?, limit: Int?, about: String?, expand: Boolean?): MemoryView[]
   @allow(auth() != null)
-  @mcp(tool: "recall", description: "Search the project's pantry, the memory all agents share: conventions, gotchas, decisions, how-tos and facts saved by earlier agents and people. Check it before exploring the codebase or making a design choice. Results carry excerpts; get_memory reads one in full.")
+  @mcp(tool: "recall", description: "Search the project's pantry, the memory all agents share: conventions, gotchas, decisions, how-tos and facts saved by earlier agents and people. Check it before exploring the codebase or making a design choice. Searches by words and by meaning, then follows links: memories linked to the best hits come with it (via). A memory that was superseded is replaced by its successor; memories that contradict each other carry contradicts. about=file:<repo>:<path> or symbol:<repo>:<name> reads what others learned about that code. Results carry excerpts; get_memory reads one in full.")
 
 /// One memory in full.
 /// @param project Project key, e.g. PAY.
 /// @param key The memory's key.
 procedure memoryGet(project: String, key: String): MemoryView
   @allow(auth() != null)
-  @mcp(tool: "get_memory", description: "Read one pantry memory in full by its key. Reading counts as use: memories nobody reads for 90 days are listed by read_pantry as candidates to forget.")
+  @mcp(tool: "get_memory", description: "Read one pantry memory in full by its key, with the links it has (links) and the memories that link to it (linked_from). Reading counts as use: memories nobody reads for 90 days are listed by read_pantry as candidates to forget.")
 
 /// The whole pantry as markdown.
 /// @param project Project key, e.g. PAY.
@@ -37,7 +39,9 @@ procedure memoryDigest(project: String): MarkdownDoc
 /// @param revision The revision you read; the save fails with a conflict if someone changed it since. 0 means it must not exist yet.
 /// @param notify Tell everyone now: a broadcast on the pass wakes every session of every cook in the pot. Only for what must be acted on at once (a new convention, a "do not touch X"); everything else reaches cooks as pantry news when they claim their next task.
 /// @param station Your own station (st_...), so a notify also reaches your other sessions.
-mutation procedure memoryRemember(project: String, title: String?, body: String, key: String?, kind: String?, tags: String?, task: String?, append: Boolean?, revision: Int?, notify: Boolean?, station: String?): MemoryView
+/// @param about Comma-separated things this memory is about: task:PAY-3, repo:<alias>, file:<alias>:<path>, symbol:<alias>:<qualified name>, memory:<key>. Recall with about= finds it there.
+/// @param supersedes The key of a memory this one replaces: the old one drops out of recall and points to this one.
+mutation procedure memoryRemember(project: String, title: String?, body: String, key: String?, kind: String?, tags: String?, task: String?, append: Boolean?, revision: Int?, notify: Boolean?, station: String?, about: String?, supersedes: String?): MemoryView
   @allow(auth() != null)
   @mcp(tool: "remember", description: "Save something the next agent on this project should know into the shared pantry: a convention, a gotcha, a decision and its reason, a how-to (build, test, deploy), a fact about the system. Search with recall first and update the existing memory (same key) rather than adding a duplicate. Not for task progress (comment on the task) and never for secrets. What you learn on a task goes in `learned` when you complete, release or block it.")
 
@@ -65,3 +69,32 @@ procedure memoryPage(project: String, kind: String?, tags: String?, page: Cursor
 /// @param page limit (default 25, at most 200) and cursor.
 procedure tagPage(project: String, q: String?, kind: String?, page: CursorPageInput): CursorPage<TagCount>
   @allow(auth() != null)
+
+/// Link a memory to another memory, a task or code.
+/// @param project Project key, e.g. PAY.
+/// @param key The memory's key.
+/// @param to What it links to: memory:<key>, task:PAY-3, repo:<alias>, file:<alias>:<path> (a trailing / is a directory) or symbol:<alias>:<qualified name>.
+/// @param rel relates_to (default for memories and tasks), about (default for code; also for tasks), supersedes, contradicts or derived_from. supersedes and contradicts only link memories.
+/// @param note Why, in a line (at most 500 characters).
+mutation procedure memoryLink(project: String, key: String, to: String, rel: String?, note: String?): MemoryLinksView
+  @allow(auth() != null)
+  @mcp(tool: "link_memory", description: "Link a pantry memory to another memory, a task or code, so recall finds it from there. relates_to joins memories and tasks; about anchors a memory to a task, a repository, a directory, a file or a symbol; supersedes marks the memory as the replacement of an older one (the old one drops out of recall); contradicts records that two memories disagree (both stay visible); derived_from names what it was drawn from. Links stay inside the pot.")
+
+/// Remove a memory's link to one target.
+/// @param project Project key, e.g. PAY.
+/// @param key The memory's key.
+/// @param to The target, in the same form as link_memory.
+/// @param rel Only this relation; omit to remove every relation to that target.
+mutation procedure memoryUnlink(project: String, key: String, to: String, rel: String?): MemoryLinksView
+  @allow(auth() != null)
+  @mcp(tool: "unlink_memory", description: "Remove a memory's link to a target. Agents can only remove links they made themselves; people and admins remove any.")
+
+/// Walk the pantry graph from a memory.
+/// @param project Project key, e.g. PAY.
+/// @param key The memory to start from.
+/// @param rel Comma-separated relations to follow (default all).
+/// @param depth How many memory-to-memory hops (default 1, max 3).
+/// @param page limit (default 25, at most 200) and cursor.
+procedure memoryNeighbors(project: String, key: String, rel: String?, depth: Int?, page: CursorPageInput?): CursorPage<MemoryEdgeView>
+  @allow(auth() != null)
+  @mcp(tool: "memory_neighbors", description: "The links of a memory and of the memories linked to it, to a depth of 1 to 3: related memories (with an excerpt), tasks and code. Use it to see what a memory belongs to before changing or replacing it.")

@@ -6,12 +6,15 @@
 //! Overwrites keep the previous version (`memory_revisions`). Forgetting is for people and
 //! admins, and for the agent that created the memory.
 
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::{
     error::{Error, Result, invalid},
+    memory_links::{self, Vectors},
     service::{emit, project_by_key, task_by_ref},
     state::Principal,
 };
@@ -20,19 +23,20 @@ pub const KINDS: &[&str] = &["note", "convention", "gotcha", "decision", "howto"
 pub const MAX_BODY: usize = 20_000;
 const MAX_TITLE: usize = 200;
 /// Bodies longer than this are cut in search results (`truncated: true`); `get_memory` reads all.
-const EXCERPT: usize = 600;
+pub(crate) const EXCERPT: usize = 600;
 /// The digest stops adding bodies past this many characters and lists the rest by title.
 const DIGEST_BUDGET: usize = 24_000;
 
 /// SQL expression for one memory's JSON. Needs aliases `m` (memories) and `pr` (projects).
-const MEMORY_JSON: &str = r#"jsonb_build_object(
+pub(crate) const MEMORY_JSON: &str = r#"jsonb_build_object(
   'key', m.key, 'project', pr.key, 'title', m.title, 'body', m.body, 'kind', m.kind,
   'tags', to_jsonb(m.tags),
   'task', (select tp.key || '-' || t.number from tasks t join projects tp on tp.id = t.project_id where t.id = m.task_id),
   'created_by', (select name from principals where id = m.created_by),
   'updated_by', (select name from principals where id = m.updated_by),
   'revision', m.revision, 'created_at', m.created_at, 'updated_at', m.updated_at,
-  'uses', m.uses, 'last_used_at', m.last_used_at)"#;
+  'uses', m.uses, 'last_used_at', m.last_used_at,
+  'matched', '[]'::jsonb, 'contradicts', '[]'::jsonb, 'links', '[]'::jsonb, 'linked_from', '[]'::jsonb)"#;
 
 /// A memory key: lowercase letters, digits, `.`, `_` and `-`, up to 80 characters, starting with
 /// a letter or digit. Anything else is folded into `-`, so a title makes a usable key.
@@ -53,7 +57,7 @@ pub fn slug(s: &str) -> String {
     out
 }
 
-fn key_of(raw: &str) -> Result<String> {
+pub(crate) fn key_of(raw: &str) -> Result<String> {
     let k = slug(raw);
     if k.is_empty() {
         return invalid("memory key is empty: use letters, digits, '.', '_' or '-'");
@@ -115,6 +119,19 @@ pub struct Remember {
     pub station: Option<String>,
 }
 
+/// What a save can add to the memory's links (`remember` with `about` and `supersedes`) and the vector lane
+/// that embeds it. `Default` is a plain save: no extra links, no embedding now (the memory is embedded before
+/// the next recall of its pot).
+#[derive(Default)]
+pub struct RememberOpts<'a> {
+    /// Targets (`task:PAY-3`, `file:<alias>:<path>`, `symbol:<alias>:<qual>`, `memory:<key>`): linked `about`
+    /// (`relates_to` for memories and tasks).
+    pub about: Vec<String>,
+    /// The key of the memory this one replaces: it drops out of recall and points here.
+    pub supersedes: Option<String>,
+    pub vectors: Option<&'a Vectors>,
+}
+
 /// Note that a chef has just read the pot's pantry: what changes after this is its news.
 async fn mark_read(c: &mut PgConnection, principal: Uuid, project: Uuid) -> Result<()> {
     sqlx::query(
@@ -164,9 +181,22 @@ pub async fn news(c: &mut PgConnection, principal: Uuid, project: Uuid) -> Resul
 /// Save a memory under `key` (derived from the title when omitted): creates it, or updates it,
 /// keeping the previous version.
 pub async fn remember(db: &PgPool, p: &Principal, r: Remember) -> Result<Value> {
+    remember_with(db, p, r, RememberOpts::default()).await
+}
+
+/// [`remember`] with links and a vector lane.
+pub async fn remember_with(
+    db: &PgPool,
+    p: &Principal,
+    r: Remember,
+    opts: RememberOpts<'_>,
+) -> Result<Value> {
     let mut tx = db.begin().await?;
-    let (out, created, pr_key) = remember_tx(&mut tx, p, &r).await?;
+    let (out, created, pr_key, id) = remember_tx(&mut tx, p, &r, &opts).await?;
     tx.commit().await?;
+    if let Some(v) = opts.vectors {
+        memory_links::embed_dirty(db, v, None, Some(&[id])).await;
+    }
     if r.notify {
         let what = if created { "new" } else { "updated" };
         let first = crate::questions::short(&body_for_notice(&out));
@@ -196,15 +226,16 @@ pub async fn remember(db: &PgPool, p: &Principal, r: Remember) -> Result<Value> 
 /// [`remember`] inside the caller's transaction (no broadcast): what `complete`, `release` and
 /// `block` use to save what the holder learned together with ending the lease.
 pub async fn remember_in(c: &mut PgConnection, p: &Principal, r: &Remember) -> Result<Value> {
-    Ok(remember_tx(c, p, r).await?.0)
+    Ok(remember_tx(c, p, r, &RememberOpts::default()).await?.0)
 }
 
-/// The saved memory, whether it was new, and its project's key.
+/// The saved memory, whether it was new, its project's key and its id.
 async fn remember_tx(
     tx: &mut PgConnection,
     p: &Principal,
     r: &Remember,
-) -> Result<(Value, bool, String)> {
+    opts: &RememberOpts<'_>,
+) -> Result<(Value, bool, String, Uuid)> {
     let title = r.title.trim().to_string();
     let body = r.body.trim().to_string();
     if title.is_empty() && r.key.is_none() {
@@ -308,7 +339,17 @@ async fn remember_tx(
                 && new_tags == old_tags
             {
                 let out = memory_json(tx, id).await?;
-                return Ok((out, false, pr.key));
+                // nothing changed, but links asked for now are still made
+                memory_links::apply_requested(
+                    tx,
+                    p,
+                    &pr,
+                    id,
+                    &opts.about,
+                    opts.supersedes.as_deref(),
+                )
+                .await?;
+                return Ok((out, false, pr.key, id));
             }
             sqlx::query(
                 "insert into memory_revisions (memory_id, revision, title, body, kind, tags, updated_by, updated_at)
@@ -342,6 +383,23 @@ async fn remember_tx(
         }
     };
     let out = memory_json(tx, id).await?;
+    memory_links::apply_requested(tx, p, &pr, id, &opts.about, opts.supersedes.as_deref()).await?;
+    let own_task: Option<Uuid> = sqlx::query_scalar("select task_id from memories where id = $1")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    memory_links::auto_links(
+        tx,
+        &pr,
+        id,
+        &key,
+        own_task,
+        &memory_links::link_text(
+            out["title"].as_str().unwrap_or(""),
+            out["body"].as_str().unwrap_or(""),
+        ),
+    )
+    .await?;
     emit(
         tx,
         Some(pr.id),
@@ -351,7 +409,7 @@ async fn remember_tx(
         json!({"key": key, "title": out["title"], "created": created}),
     )
     .await?;
-    Ok((out, created, pr.key))
+    Ok((out, created, pr.key, id))
 }
 
 fn body_for_notice(m: &Value) -> String {
@@ -474,7 +532,8 @@ async fn bump_uses(c: &mut PgConnection, project: Uuid, keys: &[String]) -> Resu
     Ok(())
 }
 
-/// One memory, in full.
+/// One memory, in full, with what it links to (`links`), what links to it (`linked_from`), the memory that
+/// superseded it (`superseded_by`) and the memories it is in conflict with (`contradicts`).
 pub async fn get(db: &PgPool, p: &Principal, project: &str, key: &str) -> Result<Value> {
     let mut c = db.acquire().await?;
     let pr = project_by_key(&mut c, p, &project.to_uppercase()).await?;
@@ -489,15 +548,17 @@ pub async fn get(db: &PgPool, p: &Principal, project: &str, key: &str) -> Result
     .execute(&mut *c)
     .await?;
     let sql = format!(
-        "select {MEMORY_JSON} from memories m join projects pr on pr.id = m.project_id
+        "select m.id, {MEMORY_JSON} from memories m join projects pr on pr.id = m.project_id
          where m.project_id = $1 and m.key = $2"
     );
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let (id, mut m): (Uuid, Value) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(pr.id)
         .bind(&key)
         .fetch_optional(&mut *c)
         .await?
-        .ok_or_else(|| Error::NotFound(format!("no memory {key} in {}", pr.key)))
+        .ok_or_else(|| Error::NotFound(format!("no memory {key} in {}", pr.key)))?;
+    memory_links::decorate_full(&mut c, id, &mut m).await?;
+    Ok(m)
 }
 
 pub struct Recall {
@@ -508,10 +569,42 @@ pub struct Recall {
     pub limit: Option<i64>,
 }
 
-/// Search the pantry: full-text over key, title and body (ranked; words OR'ed when no memory has
-/// all of them), filtered by kind and tags (all must match). Without a query: most recent first.
+/// What recall adds to words: code or task anchors, following links, and the vector lane.
+pub struct RecallOpts<'a> {
+    /// Only memories about this (`task:PAY-3`, `repo:<alias>`, `file:<alias>:<path>` (a trailing `/` is a
+    /// directory), `symbol:<alias>:<qual>`, or `memory:<key>` for a memory's neighbours).
+    pub about: Option<String>,
+    /// Add the memories linked to the best hits (marked `via`). On by default.
+    pub expand: bool,
+    pub vectors: Option<&'a Vectors>,
+}
+
+impl Default for RecallOpts<'_> {
+    fn default() -> Self {
+        RecallOpts {
+            about: None,
+            expand: true,
+            vectors: None,
+        }
+    }
+}
+
+/// Search the pantry: full-text over key, title and body (ranked; words OR'ed when no memory has all of
+/// them) fused with the vector lane (reciprocal rank fusion), filtered by kind and tags (all must match).
+/// A superseded memory is replaced by the memory that superseded it; the memories linked to the best hits
+/// follow, marked `via`; memories in conflict carry `contradicts`. Without a query: most recent first.
 /// Bodies are cut to an excerpt; `get_memory` reads one in full.
 pub async fn recall(db: &PgPool, p: &Principal, r: Recall) -> Result<Value> {
+    recall_with(db, p, r, RecallOpts::default()).await
+}
+
+/// [`recall`] with the graph options.
+pub async fn recall_with(
+    db: &PgPool,
+    p: &Principal,
+    r: Recall,
+    o: RecallOpts<'_>,
+) -> Result<Value> {
     let kind = kind_of(r.kind.as_deref())?;
     let tags = clean_tags(&r.tags);
     let limit = r.limit.unwrap_or(20).clamp(1, 100);
@@ -519,11 +612,20 @@ pub async fn recall(db: &PgPool, p: &Principal, r: Recall) -> Result<Value> {
     let mut c = db.acquire().await?;
     let pr = project_by_key(&mut c, p, &r.project.to_uppercase()).await?;
     mark_read(&mut c, p.id, pr.id).await?;
+    let about = match o.about.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => Some(memory_links::about_ids(&mut c, p, &pr, a).await?),
+        None => None,
+    };
+    if let Some(v) = o.vectors {
+        memory_links::embed_dirty(db, v, Some(pr.id), None).await;
+    }
+    // the lanes read more than `limit`: superseded and filtered-out memories drop out afterwards
+    let lane = (limit * 3).clamp(limit, 300);
 
     let run = |tsq: &'static str| {
         format!(
             "with q as (select {tsq} as tq)
-             select {MEMORY_JSON} || jsonb_build_object('rank', round(ts_rank_cd(m.search, q.tq)::numeric, 4))
+             select m.id, {MEMORY_JSON}
              from memories m join projects pr on pr.id = m.project_id, q
              where m.project_id = $1
                and ($2::text is null or m.kind = $2)
@@ -538,15 +640,15 @@ pub async fn recall(db: &PgPool, p: &Principal, r: Recall) -> Result<Value> {
     let strict = run(
         "(websearch_to_tsquery('english', coalesce($4, '')) || websearch_to_tsquery('simple', coalesce($4, '')))",
     );
-    let mut rows: Vec<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(strict))
+    let mut text_rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(strict))
         .bind(pr.id)
         .bind(kind.as_deref())
         .bind(&tags)
         .bind(query)
-        .bind(limit)
+        .bind(lane)
         .fetch_all(&mut *c)
         .await?;
-    if rows.is_empty()
+    if text_rows.is_empty()
         && let Some(q) = query
         && q.split_whitespace().count() > 1
     {
@@ -554,23 +656,139 @@ pub async fn recall(db: &PgPool, p: &Principal, r: Recall) -> Result<Value> {
             "(select coalesce(to_tsquery('english', string_agg(quote_literal(w) || ':*', ' | ')), ''::tsquery)
               from unnest(tsvector_to_array(to_tsvector('simple', coalesce($4, '')))) w)",
         );
-        rows = sqlx::query_scalar(sqlx::AssertSqlSafe(loose))
+        text_rows = sqlx::query_as(sqlx::AssertSqlSafe(loose))
             .bind(pr.id)
             .bind(kind.as_deref())
             .bind(&tags)
             .bind(Some(q))
-            .bind(limit)
+            .bind(lane)
             .fetch_all(&mut *c)
             .await?;
     }
+    let vector_rows: Vec<(Uuid, Value)> = match (o.vectors, query) {
+        (Some(v), Some(q)) => {
+            memory_links::vector_hits(&mut c, db, v, pr.id, q, kind.as_deref(), &tags, lane).await
+        }
+        _ => vec![],
+    };
+
+    // fuse the lanes: with a query, by reciprocal rank; without, the recency order of the text lane
+    let mut json_of: HashMap<Uuid, Value> = HashMap::new();
+    let mut matched: HashMap<Uuid, Vec<&'static str>> = HashMap::new();
+    for (id, v) in &text_rows {
+        json_of.entry(*id).or_insert_with(|| v.clone());
+        matched.entry(*id).or_default().push("text");
+    }
+    for (id, v) in &vector_rows {
+        json_of.entry(*id).or_insert_with(|| v.clone());
+        matched.entry(*id).or_default().push("vector");
+    }
+    let text_ids: Vec<Uuid> = text_rows.iter().map(|r| r.0).collect();
+    let vector_ids: Vec<Uuid> = vector_rows.iter().map(|r| r.0).collect();
+    let mut order: Vec<(Uuid, f64)> = if query.is_some() {
+        memory_links::rrf(&[text_ids, vector_ids])
+    } else {
+        text_ids.into_iter().map(|i| (i, 0.0)).collect()
+    };
+
+    // `about`: only the memories anchored there (with no query, those by recency)
+    if let Some(set) = &about {
+        if query.is_some() {
+            order.retain(|(id, _)| set.contains(id));
+        } else {
+            let ids: Vec<Uuid> = set.iter().copied().collect();
+            let rows =
+                memory_links::fetch_by_ids(&mut c, pr.id, &ids, kind.as_deref(), &tags).await?;
+            let mut rows: Vec<(Uuid, Value)> = rows;
+            rows.sort_by(|a, b| {
+                b.1["updated_at"]
+                    .as_str()
+                    .cmp(&a.1["updated_at"].as_str())
+                    .then_with(|| a.1["key"].as_str().cmp(&b.1["key"].as_str()))
+            });
+            order = rows.iter().map(|(i, _)| (*i, 0.0)).collect();
+            json_of.extend(rows);
+        }
+    }
+
+    // a superseded memory gives way to the one that replaced it
+    let ids: Vec<Uuid> = order.iter().map(|(i, _)| *i).collect();
+    let successor = memory_links::successors(&mut c, &ids).await?;
+    let mut via: HashMap<Uuid, String> = HashMap::new();
+    let mut hits: Vec<(Uuid, f64)> = vec![];
+    let mut taken: HashSet<Uuid> = HashSet::new();
+    let mut missing: Vec<Uuid> = vec![];
+    for (id, score) in order {
+        let (id, note) = match successor.get(&id) {
+            Some((new, _)) => {
+                let old_key = json_of
+                    .get(&id)
+                    .and_then(|m| m["key"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (*new, Some(format!("supersedes:{old_key}")))
+            }
+            None => (id, None),
+        };
+        if !taken.insert(id) {
+            continue;
+        }
+        // a successor that was a hit in its own right needs no explanation
+        if let Some(n) = note
+            && !json_of.contains_key(&id)
+        {
+            via.insert(id, n);
+            missing.push(id);
+        }
+        hits.push((id, score));
+    }
+    if !missing.is_empty() {
+        // the successor is shown whatever the filters say: it is what the superseded memory became
+        let rows = memory_links::fetch_by_ids(&mut c, pr.id, &missing, None, &[]).await?;
+        json_of.extend(rows);
+    }
+    hits.retain(|(id, _)| json_of.contains_key(id));
+    hits.truncate(limit as usize);
+
+    // the memories linked to the best hits
+    let mut extra: Vec<(Uuid, Value, String)> = vec![];
+    if o.expand && (query.is_some() || about.is_some()) {
+        let top: Vec<Uuid> = hits
+            .iter()
+            .take(memory_links::EXPAND_FROM)
+            .map(|h| h.0)
+            .collect();
+        let skip: HashSet<Uuid> = hits.iter().map(|h| h.0).collect();
+        extra = memory_links::expansion(&mut c, pr.id, &top, kind.as_deref(), &tags, &skip).await?;
+    }
+
+    let mut rows: Vec<(Uuid, Value)> = vec![];
+    for (id, score) in &hits {
+        let mut m = json_of.remove(id).unwrap_or(Value::Null);
+        if query.is_some() {
+            m["rank"] = json!((score * 10_000.0).round() / 10_000.0);
+            m["matched"] = json!(matched.get(id).cloned().unwrap_or_default());
+        }
+        if let Some(v) = via.remove(id) {
+            m["via"] = json!(v);
+        }
+        rows.push((*id, m));
+    }
+    for (id, mut m, v) in extra {
+        m["via"] = json!(v);
+        rows.push((id, m));
+    }
+    let all: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
+    let conflicts = memory_links::conflicts_of(&mut c, &all).await?;
     let keys: Vec<String> = rows
         .iter()
-        .filter_map(|m| m["key"].as_str().map(String::from))
+        .filter_map(|(_, m)| m["key"].as_str().map(String::from))
         .collect();
     bump_uses(&mut c, pr.id, &keys).await?;
-    for m in rows.iter_mut() {
-        if query.is_none() {
-            m.as_object_mut().map(|o| o.remove("rank"));
+    let mut out: Vec<Value> = Vec::with_capacity(rows.len());
+    for (id, mut m) in rows {
+        if let Some(k) = conflicts.get(&id) {
+            m["contradicts"] = json!(k);
         }
         let body = m["body"].as_str().unwrap_or("");
         if body.chars().count() > EXCERPT {
@@ -578,8 +796,9 @@ pub async fn recall(db: &PgPool, p: &Principal, r: Recall) -> Result<Value> {
             m["body"] = json!(format!("{}…", cut.trim_end()));
             m["truncated"] = json!(true);
         }
+        out.push(m);
     }
-    Ok(Value::Array(rows))
+    Ok(Value::Array(out))
 }
 
 /// A page of the pantry for the console (`memoryPage`), most recently changed first (updated_at
