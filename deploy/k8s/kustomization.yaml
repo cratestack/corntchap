@@ -8,6 +8,16 @@ resources:
   - deployment.yaml
   - service.yaml
   - ingress.yaml
+  - kg-worker.yaml
+  # Optional embedding server (vector search); then set KG_EMBED_URL=http://tei/v1 (see deploy/README.md):
+  # - embeddings.yaml
 images:
   - name: ghcr.io/cratestack/corntchap
     newTag: latest   # pin to a release tag or sha-<commit> in production
+patches:
+  # The separate kg-worker Deployment indexes; the server must not also do it inline.
+  - target: { kind: Deployment, name: corntchap }
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: KG_WORKER, value: "off" }

@@ -25,6 +25,47 @@ Prerequisites:
    `v0.1.0`, but the published image tags drop the `v` (`0.1.0`, `0.1`), so use `newTag: 0.1.0`, not `v0.1.0`.
    The image is multi-arch (amd64 and arm64).
 
+## Code graph (kg-worker, pgvector, embeddings)
+
+The code graph needs the `vector` extension and a separate indexer:
+
+- `cluster.yaml` uses `ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie` (the `standard` images ship pgvector)
+  and creates the extension for **new** clusters (`bootstrap.initdb.postInitApplicationSQL`).
+- **Existing cluster:** the app owner is not a superuser, so create the extension once, before deploying this version
+  (the migration's `create extension if not exists` then passes without privileges). The pods roll to the new image first:
+  `kubectl apply -k deploy/k8s`, wait for the cluster to be healthy, then
+  `kubectl cnpg psql corntchap-db -n corntchap -- -d corntchap -c 'create extension if not exists vector'`
+  and only then let the new server version start (or roll it after this step).
+- `kg-worker.yaml` is the indexer (same image, `args: ["kg-worker"]`, 1 replica, `emptyDir` work dir). `kustomization.yaml`
+  patches `KG_WORKER=off` onto the server so it does not also index inline.
+- Embeddings are optional and **off by default**: `embeddings.yaml` (text-embeddings-inference with
+  `Qwen/Qwen3-Embedding-0.6B`, Service `tei`) is a commented line in `kustomization.yaml`. To enable: uncomment it,
+  and uncomment the `KG_EMBED_*` env in `kg-worker.yaml` (add `KG_EMBED_URL` to the server too for query embedding, e.g. via
+  another patch). Without `KG_EMBED_URL` search runs without the vector lane.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KG_WORKER` | `inline` | `inline` indexes inside `serve`; `off` for the separate worker |
+| `KG_WORKER_CONCURRENCY` | `1` | jobs at once per worker |
+| `KG_WORK_DIR` | OS temp dir | where archives are streamed (an `emptyDir` in k8s) |
+| `KG_MAX_ARCHIVE_MB` | `512` | archive size cap |
+| `KG_MAX_FILES` | `50000` | files indexed per repo |
+| `KG_INDEX_TIMEOUT_MIN` | `30` | per-job timeout |
+| `KG_IGNORE_GLOBS` | - | extra paths to skip |
+| `KG_EXTRACT_PDFS` | `false` | index PDF text |
+| `KG_POLL_MINUTES` | `30` | forge poll interval |
+| `KG_ORPHAN_DAYS` | `7` | keep data of removed repos this long |
+| `KG_EXACT_MAX` | `50000` | row cap for exact (non-approximate) vector search |
+| `KG_EMBED_URL` | unset | OpenAI-compatible base, e.g. `http://tei/v1`; unset = no vector lane |
+| `KG_EMBED_MODEL` | - | model name sent to the endpoint |
+| `KG_EMBED_DIMS` | - | sent as `dimensions` when the model allows it |
+| `KG_EMBED_API_KEY_FILE` | unset | file holding an API key, if the endpoint needs one |
+| `KG_EMBED_BATCH` | `32` | texts per request |
+| `KG_EMBED_CONCURRENCY` | `2` | parallel requests |
+| `KG_EMBED_MAX_CHARS` | `8000` | per-text truncation |
+| `KG_EMBED_QUERY_PREFIX` | - | prefix for queries (Qwen3: `Instruct: Given a code search query, retrieve relevant code or documentation\nQuery: `) |
+| `KG_LOCAL_REPOS` | unset | dev/tests: `norm_url=/path` pairs read from a local checkout |
+
 ## Files (optional)
 
 Uploads (screenshots, logs, build artifacts, up to 1 GiB each) live in any S3-compatible store; RustFS is used in

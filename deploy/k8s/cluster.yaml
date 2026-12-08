@@ -4,13 +4,16 @@ metadata:
   name: corntchap-db
 spec:
   instances: 2
-  imageName: ghcr.io/cloudnative-pg/postgresql:18
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie   # standard images ship pgvector
   storage:
     size: 5Gi
   bootstrap:
     initdb:
       database: corntchap
       owner: corntchap
+      # New clusters only; an existing cluster needs the one-time command in deploy/README.md (the app owner is not a superuser).
+      postInitApplicationSQL:
+        - create extension if not exists vector
   # Continuous WAL archiving + base backups through the Barman Cloud CNPG-I plugin (the in-tree barmanObjectStore
   # is deprecated and the PG 18 images no longer ship barman-cloud). The ObjectStore below holds the S3 config.
   plugins:
