@@ -2,6 +2,7 @@
 //! ([`enqueue`]), the fetch of a commit from its forge or a local checkout ([`fetch`]) and the worker loop
 //! that indexes ([`worker`]). Extraction, embedding and storage live in the `kg` crate.
 
+pub mod access;
 pub mod enqueue;
 pub mod fetch;
 pub mod worker;

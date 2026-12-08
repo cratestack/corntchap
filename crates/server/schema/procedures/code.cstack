@@ -1,0 +1,92 @@
+part of "../corntchap.cstack"
+
+// The code graph of a pot's repositories (src/code_tools.rs, crates/kg). Every answer says which commit it was
+// read from (index); a repository not indexed yet answers with state queued.
+
+/// Search the code and docs of a pot's repositories by meaning, words and names.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias; left out: every repository of the pot (at most 10), fused.
+/// @param query What to look for: a question, words from the code, or a name.
+/// @param scope code, docs or all (default).
+/// @param kind Only this kind of symbol (function, struct, class, ...).
+/// @param path Only files under this path prefix.
+/// @param limit Hits to return (default 10, at most 50).
+/// @param expand Also give each symbol's callers and callees (at most 5 each).
+procedure codeSearch(project: String, repo: String?, query: String, scope: String?, kind: String?, path: String?, limit: Int?, expand: Boolean?): CodeSearchView
+  @allow(auth() != null)
+  @mcp(tool: "code_search", description: "Search the code graph of a pot's repositories (the main branch, see index.sha): meaning, words and names together. Hits are symbols (with their signature and an excerpt), code chunks and doc sections, best first. repo is the repository's alias; leave it out to search all of the pot's repositories. scope code or docs narrows it; path is a file prefix; expand adds callers and callees. Then use get_symbol, code_neighbors, file_outline or explain_code. A repository that is not indexed yet answers with state queued.")
+
+/// Find symbols by name.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param name The symbol's name: exact first, then prefix, then similar.
+/// @param kind Only this kind of symbol (function, struct, class, ...).
+/// @param path Only files under this path prefix.
+/// @param page limit (default 25, at most 200) and the cursor of the previous page.
+procedure symbolFind(project: String, repo: String?, name: String, kind: String?, path: String?, page: CursorPageInput?): CursorPage<SymbolView>
+  @allow(auth() != null)
+  @mcp(tool: "find_symbol", description: "Find symbols by name in a repository's code graph: exact matches first, then prefix, then similar names, a page at a time (items, nextCursor). Narrow with kind (function, struct, ...) and path (prefix). repo may be left out when the pot has one repository. Empty while the repository is not indexed yet (list_repo_index shows its state).")
+
+/// A symbol, its code and what is around it.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param symbol An id from another answer, a codegraph id, path:line, or a bare name (when unique).
+procedure symbolGet(project: String, repo: String?, symbol: String): SymbolDetail
+  @allow(auth() != null)
+  @mcp(tool: "get_symbol", description: "One symbol of a repository's code graph: its signature, code (at most 8000 characters, truncated says if cut), the symbol that contains it, callers and callees (at most 10 each), members (at most 30), the doc sections that mention it and this pot's memories about it. symbol is an id from another answer, path:line, or a bare name; a name that fits several symbols is refused with the candidates.")
+
+/// Walk the call graph around a symbol.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param symbol The symbol to start from (see get_symbol).
+/// @param direction in (callers), out (callees, the default) or both.
+/// @param rel Comma-separated relations to follow (calls, contains, method, imports, references, mentions, links_to); default calls.
+/// @param depth How far to walk (default 1, at most 3).
+/// @param page limit (default 25, at most 200) and the cursor of the previous page.
+procedure codeNeighbors(project: String, repo: String?, symbol: String, direction: String?, rel: String?, depth: Int?, page: CursorPageInput?): CursorPage<NeighborView>
+  @allow(auth() != null)
+  @mcp(tool: "code_neighbors", description: "Symbols near a symbol in the code graph, nearest first, a page at a time (items, nextCursor). direction in gives its callers, out (the default) what it calls, both either. rel is a comma list (default calls); depth up to 3 follows the chain (each symbol is listed once, at its shallowest depth; a walk stops at 2000 symbols).")
+
+/// The shortest path between two symbols.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param from The symbol to start from (see get_symbol).
+/// @param to The symbol to reach.
+/// @param rel Comma-separated relations to follow; default calls.
+/// @param undirected Follow edges both ways (default false: from calls to).
+/// @param maxDepth Longest path (default 6, at most 12).
+procedure codePath(project: String, repo: String?, from: String, to: String, rel: String?, undirected: Boolean?, maxDepth: Int?): CodePathView
+  @allow(auth() != null)
+  @mcp(tool: "code_path", description: "How one symbol reaches another in the code graph: the shortest chain of calls (or other relations) from `from` to `to`, at most maxDepth edges. found false: none within the depth (undirected true also follows edges backwards). explored says how much of the graph was looked at.")
+
+/// The definitions of a file.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param path The file's path in the repository.
+/// @param page limit (default 25, at most 200) and the cursor of the previous page.
+procedure fileOutline(project: String, repo: String?, path: String, page: CursorPageInput?): CursorPage<SymbolView>
+  @allow(auth() != null)
+  @mcp(tool: "file_outline", description: "The definitions of a file in source order (for a doc: its sections), a page at a time (items, nextCursor): kind, name, lines and signature of each.")
+
+/// What a repository, directory, file or symbol is, from the graph.
+/// @param project Pot key, e.g. PAY.
+/// @param repo A repository's alias (optional with one repository).
+/// @param target A directory, a file path or a symbol (see get_symbol); left out: the repository.
+procedure codeExplain(project: String, repo: String?, target: String?): CodeExplainView
+  @allow(auth() != null)
+  @mcp(tool: "explain_code", description: "Understand a repository, directory, file or symbol: size and languages, its most important symbols, where it is entered, which directories it calls and which call it, its sub-directories and files, the docs about it and what this pot's agents learned there (memories). Start here on code you do not know; save what you learn with remember about=file:<repo>:<path>.")
+
+/// The code graph state of a pot's repositories.
+/// @param project Pot key, e.g. PAY.
+/// @param page limit (default 25, at most 200) and the cursor of the previous page.
+procedure repoIndexPage(project: String, page: CursorPageInput?): CursorPage<RepoIndexView>
+  @allow(auth() != null)
+  @mcp(tool: "list_repo_index", description: "Which repositories of a pot have a code graph, a page at a time (items, nextCursor): state (queued, indexing, ready, failed), the indexed commit and when, how many files, symbols and chunks, how many have a vector, the commit waiting, the last error, and how many pots share the graph.")
+
+/// Index a repository again.
+/// @param project Pot key, e.g. PAY.
+/// @param repo The repository's alias.
+/// @param full Re-parse and rewrite everything, not just what changed (vectors are still reused).
+mutation procedure repoReindex(project: String, repo: String, full: Boolean?): RepoIndexView
+  @allow(auth() != null)
+  @mcp(tool: "reindex_repo", description: "Queue indexing of a repository's code graph again (owners of the pot's team, super-admins, and cooks acting for them with `manage`). The graph follows pushes and polls by itself: use this after a failure was fixed or when it looks wrong; full rebuilds everything. Answers with the repository's index state.")

@@ -681,7 +681,13 @@ impl ProcedureRegistry for Procedures {
             tags: csv(&a.tags),
             limit: a.limit,
         };
-        typed(pantry::recall(&self.state.db, &p, r).await)
+        let vectors = crate::memory_links::vectors(&self.state.config.kg).await;
+        let o = pantry::RecallOpts {
+            about: a.about,
+            expand: a.expand.unwrap_or(true),
+            vectors: vectors.as_ref(),
+        };
+        typed(pantry::recall_with(&self.state.db, &p, r, o).await)
     }
 
     async fn memory_page(
@@ -776,7 +782,79 @@ impl ProcedureRegistry for Procedures {
             notify: a.notify.unwrap_or(false),
             station: a.station,
         };
-        typed(pantry::remember(&self.state.db, &p, r).await)
+        let vectors = crate::memory_links::vectors(&self.state.config.kg).await;
+        let o = pantry::RememberOpts {
+            about: csv(&a.about),
+            supersedes: a.supersedes,
+            vectors: vectors.as_ref(),
+        };
+        typed(pantry::remember_with(&self.state.db, &p, r, o).await)
+    }
+
+    async fn memory_link(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: memory_link::Args,
+        _z: memory_link::Authorized,
+    ) -> Result<memory_link::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            crate::memory_links::link_memory(
+                &self.state.db,
+                &p,
+                &a.project,
+                &a.key,
+                &a.to,
+                a.rel.as_deref(),
+                a.note.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    async fn memory_unlink(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: memory_unlink::Args,
+        _z: memory_unlink::Authorized,
+    ) -> Result<memory_unlink::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            crate::memory_links::unlink_memory(
+                &self.state.db,
+                &p,
+                &a.project,
+                &a.key,
+                &a.to,
+                a.rel.as_deref(),
+            )
+            .await,
+        )
+    }
+
+    async fn memory_neighbors(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: memory_neighbors::Args,
+        _z: memory_neighbors::Authorized,
+    ) -> Result<memory_neighbors::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            crate::memory_links::neighbors(
+                &self.state.db,
+                &p,
+                &a.project,
+                &a.key,
+                &csv(&a.rel),
+                a.depth,
+                &a.page.unwrap_or_default(),
+            )
+            .await
+            .map(|(items, next)| crate::paging::page_json(items, next)),
+        )
     }
 
     async fn memory_forget(
@@ -1498,6 +1576,202 @@ impl ProcedureRegistry for Procedures {
             ))
             .await
             .map(|(items, next)| crate::paging::page_json(items, next)),
+        )
+    }
+
+    async fn code_search(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: code_search::Args,
+        _z: code_search::Authorized,
+    ) -> Result<code_search::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::search(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.query,
+                a.scope.as_deref(),
+                a.kind.as_deref(),
+                a.path.as_deref(),
+                a.limit,
+                a.expand.unwrap_or(false),
+            ))
+            .await,
+        )
+    }
+
+    async fn symbol_find(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: symbol_find::Args,
+        _z: symbol_find::Authorized,
+    ) -> Result<symbol_find::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::find(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.name,
+                a.kind.as_deref(),
+                a.path.as_deref(),
+                &a.page.unwrap_or_default(),
+            ))
+            .await,
+        )
+    }
+
+    async fn symbol_get(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: symbol_get::Args,
+        _z: symbol_get::Authorized,
+    ) -> Result<symbol_get::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::get(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.symbol,
+            ))
+            .await,
+        )
+    }
+
+    async fn code_neighbors(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: code_neighbors::Args,
+        _z: code_neighbors::Authorized,
+    ) -> Result<code_neighbors::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::neighbors(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.symbol,
+                a.direction.as_deref(),
+                a.rel.as_deref(),
+                a.depth,
+                &a.page.unwrap_or_default(),
+            ))
+            .await,
+        )
+    }
+
+    async fn code_path(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: code_path::Args,
+        _z: code_path::Authorized,
+    ) -> Result<code_path::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::path(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.from,
+                &a.to,
+                a.rel.as_deref(),
+                a.undirected.unwrap_or(false),
+                a.maxDepth,
+            ))
+            .await,
+        )
+    }
+
+    async fn file_outline(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: file_outline::Args,
+        _z: file_outline::Authorized,
+    ) -> Result<file_outline::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::outline(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                &a.path,
+                &a.page.unwrap_or_default(),
+            ))
+            .await,
+        )
+    }
+
+    async fn code_explain(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: code_explain::Args,
+        _z: code_explain::Authorized,
+    ) -> Result<code_explain::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::explain(
+                &self.state,
+                &p,
+                &a.project,
+                a.repo.as_deref(),
+                a.target.as_deref(),
+            ))
+            .await,
+        )
+    }
+
+    async fn repo_index_page(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: repo_index_page::Args,
+        _z: repo_index_page::Authorized,
+    ) -> Result<repo_index_page::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::index_page(
+                &self.state,
+                &p,
+                &a.project,
+                &a.page.unwrap_or_default(),
+            ))
+            .await,
+        )
+    }
+
+    async fn repo_reindex(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: repo_reindex::Args,
+        _z: repo_reindex::Authorized,
+    ) -> Result<repo_reindex::Output, CratestackError> {
+        let p = principal(ctx)?;
+        typed(
+            Box::pin(crate::code_tools::reindex(
+                &self.state,
+                &p,
+                &a.project,
+                &a.repo,
+                a.full.unwrap_or(false),
+            ))
+            .await,
         )
     }
 

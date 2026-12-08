@@ -60,6 +60,8 @@ type RepoView {
   default_branch String?
   /// Repositories of the pot this one depends on: serving a task in one of them tells this one's cooks.
   depends_on RepoLinkView[]
+  /// The repository's code graph (see list_repo_index); absent where it is not looked up.
+  index RepoIndexView?
 }
 
 /// A dependency of one repository on another.
