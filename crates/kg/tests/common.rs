@@ -6,25 +6,41 @@ use kg::store::{embed_sha, sha256};
 use sqlx::PgPool;
 
 pub fn admin_url() -> String {
-    std::env::var("TEST_DATABASE_ADMIN_URL").unwrap_or_else(|_| "postgres://corn:corn@127.0.0.1/postgres".into())
+    std::env::var("TEST_DATABASE_ADMIN_URL")
+        .unwrap_or_else(|_| "postgres://corn:corn@127.0.0.1/postgres".into())
 }
 
 /// A fresh migrated database, or `None` (with a message on stderr) when `vector` is not installed on the server.
 pub async fn fresh_db() -> Option<PgPool> {
-    let admin = PgPool::connect(&admin_url()).await.expect("admin connection (set TEST_DATABASE_ADMIN_URL)");
-    let have: Option<(String,)> = sqlx::query_as("select name from pg_available_extensions where name = 'vector'")
-        .fetch_optional(&admin)
+    let admin = PgPool::connect(&admin_url())
         .await
-        .unwrap();
+        .expect("admin connection (set TEST_DATABASE_ADMIN_URL)");
+    let have: Option<(String,)> =
+        sqlx::query_as("select name from pg_available_extensions where name = 'vector'")
+            .fetch_optional(&admin)
+            .await
+            .unwrap();
     if have.is_none() {
-        eprintln!("SKIPPED: the `vector` extension (pgvector) is not available on this Postgres server; use pgvector/pgvector:0.8.7-pg18-trixie");
+        eprintln!(
+            "SKIPPED: the `vector` extension (pgvector) is not available on this Postgres server; use pgvector/pgvector:0.8.7-pg18-trixie"
+        );
         return None;
     }
     let name = format!("ct_kg_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}"))).execute(&admin).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
     let url = admin_url().rsplit_once('/').unwrap().0.to_string() + "/" + &name;
-    let pool = sqlx::postgres::PgPoolOptions::new().max_connections(8).connect(&url).await.unwrap();
-    sqlx::migrate!("../server/migrations").run(&pool).await.unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::migrate!("../server/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
     Some(pool)
 }
 
@@ -45,7 +61,14 @@ pub async fn new_job(db: &PgPool, repo: uuid::Uuid) -> i64 {
 }
 
 pub fn file(path: &str, body: &str) -> FileRow {
-    FileRow { path: path.into(), language: "rust".into(), kind: "code", content_sha: sha256(body.as_bytes()), bytes: body.len() as i32, lines: body.lines().count() as i32 }
+    FileRow {
+        path: path.into(),
+        language: "rust".into(),
+        kind: "code",
+        content_sha: sha256(body.as_bytes()),
+        bytes: body.len() as i32,
+        lines: body.lines().count() as i32,
+    }
 }
 
 pub fn node(path: &str, name: &str, line: i32) -> NodeRow {
@@ -83,8 +106,24 @@ pub fn chunk(path: &str, name: &str, line: i32, model: &str) -> ChunkRow {
 
 /// Two files, `a.rs` (alpha, beta; alpha calls beta) and `b.rs` (gamma; calls alpha), plus a synthetic route.
 pub fn snapshot(sha: &str, model: &str, a_body: &str) -> Snapshot {
-    let mut nodes = vec![node("a.rs", "alpha", 1), node("a.rs", "beta", 5), node("b.rs", "gamma", 1)];
-    nodes.push(NodeRow { cg_id: "route:GET:/x".into(), path: None, qual: "route:GET:/x".into(), kind: "route".into(), name: "GET /x".into(), start_line: None, end_line: None, signature: None, fan_in: 0, fan_out: 1, rank: 0.0 });
+    let mut nodes = vec![
+        node("a.rs", "alpha", 1),
+        node("a.rs", "beta", 5),
+        node("b.rs", "gamma", 1),
+    ];
+    nodes.push(NodeRow {
+        cg_id: "route:GET:/x".into(),
+        path: None,
+        qual: "route:GET:/x".into(),
+        kind: "route".into(),
+        name: "GET /x".into(),
+        start_line: None,
+        end_line: None,
+        signature: None,
+        fan_in: 0,
+        fan_out: 1,
+        rank: 0.0,
+    });
     nodes[0].fan_out = 1;
     nodes[1].fan_in = 1;
     Snapshot {
@@ -92,11 +131,27 @@ pub fn snapshot(sha: &str, model: &str, a_body: &str) -> Snapshot {
         files: vec![file("a.rs", a_body), file("b.rs", "fn gamma() {}")],
         nodes,
         edges: vec![
-            EdgeRow { src: "a.rs#1:alpha".into(), dst: "a.rs#5:beta".into(), rel: Rel::Calls },
-            EdgeRow { src: "b.rs#1:gamma".into(), dst: "a.rs#1:alpha".into(), rel: Rel::Calls },
-            EdgeRow { src: "route:GET:/x".into(), dst: "b.rs#1:gamma".into(), rel: Rel::Calls },
+            EdgeRow {
+                src: "a.rs#1:alpha".into(),
+                dst: "a.rs#5:beta".into(),
+                rel: Rel::Calls,
+            },
+            EdgeRow {
+                src: "b.rs#1:gamma".into(),
+                dst: "a.rs#1:alpha".into(),
+                rel: Rel::Calls,
+            },
+            EdgeRow {
+                src: "route:GET:/x".into(),
+                dst: "b.rs#1:gamma".into(),
+                rel: Rel::Calls,
+            },
         ],
-        chunks: vec![chunk("a.rs", "alpha", 1, model), chunk("a.rs", "beta", 5, model), chunk("b.rs", "gamma", 1, model)],
+        chunks: vec![
+            chunk("a.rs", "alpha", 1, model),
+            chunk("a.rs", "beta", 5, model),
+            chunk("b.rs", "gamma", 1, model),
+        ],
         modules: vec![ModuleRow {
             path: String::new(),
             files: 2,

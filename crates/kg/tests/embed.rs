@@ -25,15 +25,27 @@ fn s(v: &[&str]) -> Vec<String> {
 async fn batches_truncates_and_authenticates() {
     let m = MockEmbed::start().await;
     let e = Embedder::new(cfg(&m));
-    let out = e.embed(&s(&["aaaaaaaaaa", "b", "c", "d", "é1234567"])).await.unwrap();
+    let out = e
+        .embed(&s(&["aaaaaaaaaa", "b", "c", "d", "é1234567"]))
+        .await
+        .unwrap();
     assert_eq!(out.len(), 5);
     assert_eq!(out[0], vector("aaaaa"));
     assert_eq!(out[4], vector("é1234"));
     let mut reqs = m.requests();
     reqs.sort_by_key(|r| r.inputs[0].clone());
-    assert_eq!(reqs.iter().map(|r| r.inputs.len()).collect::<Vec<_>>(), vec![2, 2, 1]);
-    assert!(reqs.iter().all(|r| r.model == "m" && r.dimensions == Some(8)));
-    assert!(reqs.iter().all(|r| r.authorization.as_deref() == Some("Bearer sekret")));
+    assert_eq!(
+        reqs.iter().map(|r| r.inputs.len()).collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    assert!(
+        reqs.iter()
+            .all(|r| r.model == "m" && r.dimensions == Some(8))
+    );
+    assert!(
+        reqs.iter()
+            .all(|r| r.authorization.as_deref() == Some("Bearer sekret"))
+    );
     assert!(e.embed(&[]).await.unwrap().is_empty());
 }
 
@@ -41,7 +53,10 @@ async fn batches_truncates_and_authenticates() {
 async fn resorts_by_index() {
     let m = MockEmbed::start().await;
     m.set_reverse(true);
-    let e = Embedder::new(EmbedConfig { batch: 10, ..cfg(&m) });
+    let e = Embedder::new(EmbedConfig {
+        batch: 10,
+        ..cfg(&m)
+    });
     let out = e.embed(&s(&["one", "two", "three"])).await.unwrap();
     assert_eq!(out, vec![vector("one"), vector("two"), vector("three")]);
 }
@@ -49,11 +64,19 @@ async fn resorts_by_index() {
 #[tokio::test]
 async fn retry_after_is_honoured() {
     let m = MockEmbed::start().await;
-    m.push_fault(Fault::Status { code: 429, body: "slow down".into(), retry_after: Some("1".into()) });
+    m.push_fault(Fault::Status {
+        code: 429,
+        body: "slow down".into(),
+        retry_after: Some("1".into()),
+    });
     let e = Embedder::new(cfg(&m));
     let t = Instant::now();
     let out = e.embed(&s(&["x"])).await.unwrap();
-    assert!(t.elapsed() >= Duration::from_secs(1), "waited {:?}", t.elapsed());
+    assert!(
+        t.elapsed() >= Duration::from_secs(1),
+        "waited {:?}",
+        t.elapsed()
+    );
     assert_eq!(out, vec![vector("x")]);
     assert_eq!(m.requests().len(), 2);
 }
@@ -61,11 +84,23 @@ async fn retry_after_is_honoured() {
 #[tokio::test]
 async fn server_errors_retry_then_transient() {
     let m = MockEmbed::start().await;
-    m.push_fault(Fault::Status { code: 503, body: "down".into(), retry_after: None });
+    m.push_fault(Fault::Status {
+        code: 503,
+        body: "down".into(),
+        retry_after: None,
+    });
     let e = Embedder::new(cfg(&m));
-    assert_eq!(e.embed(&s(&["x"])).await.unwrap().len(), 1, "one 503 is retried");
+    assert_eq!(
+        e.embed(&s(&["x"])).await.unwrap().len(),
+        1,
+        "one 503 is retried"
+    );
     for _ in 0..4 {
-        m.push_fault(Fault::Status { code: 500, body: "boom".into(), retry_after: None });
+        m.push_fault(Fault::Status {
+            code: 500,
+            body: "boom".into(),
+            retry_after: None,
+        });
     }
     match e.embed(&s(&["y"])).await {
         Err(EmbedError::Transient(msg)) => assert!(msg.contains("boom"), "{msg}"),
@@ -77,7 +112,11 @@ async fn server_errors_retry_then_transient() {
 #[tokio::test]
 async fn bad_request_is_fatal_with_body() {
     let m = MockEmbed::start().await;
-    m.push_fault(Fault::Status { code: 400, body: "input too long".into(), retry_after: None });
+    m.push_fault(Fault::Status {
+        code: 400,
+        body: "input too long".into(),
+        retry_after: None,
+    });
     let e = Embedder::new(cfg(&m));
     match e.embed(&s(&["x"])).await {
         Err(EmbedError::Fatal(msg)) => assert!(msg.contains("input too long"), "{msg}"),
@@ -92,7 +131,10 @@ async fn dims_mismatch() {
     m.set_dims(4);
     let e = Embedder::new(cfg(&m));
     match e.embed(&s(&["x"])).await {
-        Err(EmbedError::Dims { expected: 8, got: 4 }) => {}
+        Err(EmbedError::Dims {
+            expected: 8,
+            got: 4,
+        }) => {}
         other => panic!("expected Dims, got {other:?}"),
     }
 }

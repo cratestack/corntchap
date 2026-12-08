@@ -28,7 +28,8 @@ pub fn hex(sha: &Sha) -> String {
 }
 
 fn to_sha(v: &[u8]) -> Result<Sha> {
-    v.try_into().map_err(|_| anyhow::anyhow!("a sha must be 32 bytes, got {}", v.len()))
+    v.try_into()
+        .map_err(|_| anyhow::anyhow!("a sha must be 32 bytes, got {}", v.len()))
 }
 
 /// pgvector text form `[0.1,0.2]`.
@@ -54,14 +55,19 @@ pub struct Changed {
     pub unchanged: usize,
 }
 
-pub async fn changed_files(db: &PgPool, repo: Uuid, files: &[crate::model::FileRow]) -> Result<Changed> {
-    let stored: HashMap<String, Vec<u8>> =
-        sqlx::query_as::<_, (String, Vec<u8>)>("select path, content_sha from kg_files where repo_id = $1")
-            .bind(repo)
-            .fetch_all(db)
-            .await?
-            .into_iter()
-            .collect();
+pub async fn changed_files(
+    db: &PgPool,
+    repo: Uuid,
+    files: &[crate::model::FileRow],
+) -> Result<Changed> {
+    let stored: HashMap<String, Vec<u8>> = sqlx::query_as::<_, (String, Vec<u8>)>(
+        "select path, content_sha from kg_files where repo_id = $1",
+    )
+    .bind(repo)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
     let mut out = Changed::default();
     let mut seen = HashSet::new();
     for f in files {
@@ -71,14 +77,22 @@ pub async fn changed_files(db: &PgPool, repo: Uuid, files: &[crate::model::FileR
             _ => out.changed.push(f.path.clone()),
         }
     }
-    out.removed = stored.keys().filter(|p| !seen.contains(p.as_str())).cloned().collect();
+    out.removed = stored
+        .keys()
+        .filter(|p| !seen.contains(p.as_str()))
+        .cloned()
+        .collect();
     out.removed.sort();
     Ok(out)
 }
 
 /// Vectors already computed for these `embed_sha`s with this model: chunks of any repository plus
 /// `kg_pending_vectors` of any job.
-pub async fn known_vectors(db: &PgPool, model: i16, shas: &[Sha]) -> Result<HashMap<Sha, HalfVector>> {
+pub async fn known_vectors(
+    db: &PgPool,
+    model: i16,
+    shas: &[Sha],
+) -> Result<HashMap<Sha, HalfVector>> {
     let mut out = HashMap::new();
     for page in shas.chunks(PAGE) {
         let keys: Vec<Vec<u8>> = page.iter().map(|s| s.to_vec()).collect();
@@ -136,11 +150,14 @@ pub async fn apply(
     model: Option<&Model>,
 ) -> Result<serde_json::Value> {
     let mut tx = db.begin().await?;
-    sqlx::query("set local statement_timeout = '15min'").execute(&mut *tx).await?;
-    let locked: Option<(Uuid,)> = sqlx::query_as("select id from kg_repos where id = $1 for update")
-        .bind(repo)
-        .fetch_optional(&mut *tx)
+    sqlx::query("set local statement_timeout = '15min'")
+        .execute(&mut *tx)
         .await?;
+    let locked: Option<(Uuid,)> =
+        sqlx::query_as("select id from kg_repos where id = $1 for update")
+            .bind(repo)
+            .fetch_optional(&mut *tx)
+            .await?;
     if locked.is_none() {
         bail!("repository {repo} does not exist");
     }
@@ -176,7 +193,12 @@ pub async fn apply(
     }
 
     // Files: removed and changed go (cascading to their nodes, chunks, edges), then upsert.
-    let gone: Vec<String> = changed.removed.iter().chain(changed.changed.iter()).cloned().collect();
+    let gone: Vec<String> = changed
+        .removed
+        .iter()
+        .chain(changed.changed.iter())
+        .cloned()
+        .collect();
     if !gone.is_empty() {
         sqlx::query("delete from kg_nodes where repo_id = $1 and file_id in (select id from kg_files where repo_id = $1 and path = any($2))")
             .bind(repo)
@@ -225,15 +247,23 @@ pub async fn apply(
             .collect();
 
     // Synthetic nodes (no file) and all edges are rebuilt.
-    sqlx::query("delete from kg_edges where repo_id = $1").bind(repo).execute(&mut *tx).await?;
-    sqlx::query("delete from kg_nodes where repo_id = $1 and file_id is null").bind(repo).execute(&mut *tx).await?;
+    sqlx::query("delete from kg_edges where repo_id = $1")
+        .bind(repo)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("delete from kg_nodes where repo_id = $1 and file_id is null")
+        .bind(repo)
+        .execute(&mut *tx)
+        .await?;
 
     // Nodes: upsert everything; rows of unchanged files keep their id and are rewritten only when a value moved.
     for page in s.nodes.chunks(PAGE) {
         let mut file_col = Vec::with_capacity(page.len());
         for n in page {
             file_col.push(match &n.path {
-                Some(p) => Some(*file_ids.get(p).with_context(|| format!("node {} is in {p}, which is not a snapshot file", n.cg_id))?),
+                Some(p) => Some(*file_ids.get(p).with_context(|| {
+                    format!("node {} is in {p}, which is not a snapshot file", n.cg_id)
+                })?),
                 None => None,
             });
         }
@@ -312,16 +342,26 @@ pub async fn apply(
     }
 
     // Chunks of changed files (the old ones were deleted above).
-    let new_chunks: Vec<_> = s.chunks.iter().filter(|c| changed_set.contains(c.path.as_str())).collect();
+    let new_chunks: Vec<_> = s
+        .chunks
+        .iter()
+        .filter(|c| changed_set.contains(c.path.as_str()))
+        .collect();
     let mut embedded = 0usize;
     for page in new_chunks.chunks(PAGE) {
         let mut file_col = Vec::with_capacity(page.len());
         let mut node_col = Vec::with_capacity(page.len());
         let mut vec_col: Vec<Option<String>> = Vec::with_capacity(page.len());
         for c in page {
-            file_col.push(*file_ids.get(&c.path).with_context(|| format!("chunk in {}, not a snapshot file", c.path))?);
+            file_col.push(
+                *file_ids
+                    .get(&c.path)
+                    .with_context(|| format!("chunk in {}, not a snapshot file", c.path))?,
+            );
             node_col.push(c.node.as_ref().and_then(|n| node_ids.get(n)).copied());
-            let v = model.and_then(|_| vectors.get(c.embed_sha.as_slice())).cloned();
+            let v = model
+                .and_then(|_| vectors.get(c.embed_sha.as_slice()))
+                .cloned();
             embedded += v.is_some() as usize;
             vec_col.push(v);
         }
@@ -354,7 +394,10 @@ pub async fn apply(
         .await?;
 
     // Modules.
-    sqlx::query("delete from kg_modules where repo_id = $1").bind(repo).execute(&mut *tx).await?;
+    sqlx::query("delete from kg_modules where repo_id = $1")
+        .bind(repo)
+        .execute(&mut *tx)
+        .await?;
     for m in &s.modules {
         sqlx::query(
             "insert into kg_modules (repo_id, path, files, symbols, lines, langs, top, entry, deps, used_by, docs, digest_sha)
@@ -414,7 +457,10 @@ pub async fn apply(
     .bind(&stats)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("delete from kg_pending_vectors where job_id = $1").bind(job).execute(&mut *tx).await?;
+    sqlx::query("delete from kg_pending_vectors where job_id = $1")
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
     finish(tx).await?;
     Ok(stats)
 }
@@ -430,7 +476,10 @@ mod tests {
 
     #[test]
     fn sha256_known_vector() {
-        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

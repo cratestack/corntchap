@@ -70,7 +70,11 @@ impl Cache {
         if self.map.len() >= CACHE_CAP && !self.map.contains_key(&k) {
             self.map.retain(|_, (at, _, _)| at.elapsed() < CACHE_TTL);
             if self.map.len() >= CACHE_CAP
-                && let Some(old) = self.map.iter().min_by_key(|(_, (_, used, _))| *used).map(|(k, _)| k.clone())
+                && let Some(old) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, used, _))| *used)
+                    .map(|(k, _)| k.clone())
             {
                 self.map.remove(&old);
             }
@@ -103,9 +107,19 @@ struct Item {
 
 impl Embedder {
     pub fn new(c: EmbedConfig) -> Self {
-        let http = reqwest::Client::builder().timeout(c.timeout).build().expect("reqwest client");
+        let http = reqwest::Client::builder()
+            .timeout(c.timeout)
+            .build()
+            .expect("reqwest client");
         let url = format!("{}/embeddings", c.base_url.trim_end_matches('/'));
-        Self { inner: Arc::new(Inner { cfg: c, http, url, cache: Mutex::default() }) }
+        Self {
+            inner: Arc::new(Inner {
+                cfg: c,
+                http,
+                url,
+                cache: Mutex::default(),
+            }),
+        }
     }
 
     /// Embed `inputs` (each cut to `max_chars` characters), in order. Batches of `batch`, at most
@@ -122,7 +136,8 @@ impl Embedder {
                 (n, inner.request(&chunk).await)
             });
         }
-        let mut parts: Vec<Option<Vec<Vec<f32>>>> = vec![None; texts.len().div_ceil(cfg.batch.max(1))];
+        let mut parts: Vec<Option<Vec<Vec<f32>>>> =
+            vec![None; texts.len().div_ceil(cfg.batch.max(1))];
         let mut first_err: Option<(usize, EmbedError)> = None;
         while let Some(joined) = set.join_next().await {
             let (n, res) = joined.map_err(|e| EmbedError::Fatal(format!("embedding task: {e}")))?;
@@ -178,8 +193,10 @@ impl Inner {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        let resp: Resp =
-                            r.json().await.map_err(|e| EmbedError::Fatal(format!("bad response body: {e}")))?;
+                        let resp: Resp = r
+                            .json()
+                            .await
+                            .map_err(|e| EmbedError::Fatal(format!("bad response body: {e}")))?;
                         return self.finish(batch.len(), resp);
                     }
                     let retry_after = r
@@ -209,7 +226,10 @@ impl Inner {
 
     fn finish(&self, expected: usize, mut resp: Resp) -> Result<Vec<Vec<f32>>, EmbedError> {
         if resp.data.len() != expected {
-            return Err(EmbedError::Fatal(format!("expected {expected} embeddings, got {}", resp.data.len())));
+            return Err(EmbedError::Fatal(format!(
+                "expected {expected} embeddings, got {}",
+                resp.data.len()
+            )));
         }
         resp.data.sort_by_key(|i| i.index);
         if resp.data.iter().enumerate().any(|(n, i)| i.index != n) {
@@ -218,7 +238,10 @@ impl Inner {
         if let Some(d) = self.cfg.dims
             && let Some(bad) = resp.data.iter().find(|i| i.embedding.len() != d as usize)
         {
-            return Err(EmbedError::Dims { expected: d, got: bad.embedding.len() });
+            return Err(EmbedError::Dims {
+                expected: d,
+                got: bad.embedding.len(),
+            });
         }
         Ok(resp.data.into_iter().map(|i| i.embedding).collect())
     }

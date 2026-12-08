@@ -26,12 +26,19 @@ pub fn vector_dims(text: &str, dims: usize) -> Vec<f32> {
         h.update(text.as_bytes());
         for b in h.finalize().chunks(4) {
             if out.len() < dims {
-                out.push(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32 / u32::MAX as f32 - 0.5);
+                out.push(
+                    u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32 / u32::MAX as f32 - 0.5,
+                );
             }
         }
         block += 1;
     }
-    let norm = out.iter().map(|x| x * x).sum::<f32>().sqrt().max(f32::EPSILON);
+    let norm = out
+        .iter()
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt()
+        .max(f32::EPSILON);
     out.iter().map(|x| x / norm).collect()
 }
 
@@ -42,7 +49,11 @@ pub fn vector(text: &str) -> Vec<f32> {
 /// One scripted failure, consumed by the next request.
 #[derive(Clone, Debug)]
 pub enum Fault {
-    Status { code: u16, body: String, retry_after: Option<String> },
+    Status {
+        code: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -75,13 +86,21 @@ impl MockEmbed {
             dims: Mutex::new(DIMS),
             reverse: Mutex::new(false),
         });
-        let app = Router::new().route("/v1/embeddings", post(handle)).with_state(inner.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind mock embed");
+        let app = Router::new()
+            .route("/v1/embeddings", post(handle))
+            .with_state(inner.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock embed");
         let addr: SocketAddr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Self { base_url: format!("http://{addr}/v1"), inner, task }
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            inner,
+            task,
+        }
     }
 
     /// Queue failures answered before any normal response, in order.
@@ -111,9 +130,16 @@ impl Drop for MockEmbed {
     }
 }
 
-async fn handle(State(s): State<Arc<Inner>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn handle(
+    State(s): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let inputs: Vec<String> = match &body["input"] {
-        Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
         Value::String(x) => vec![x.clone()],
         _ => vec![],
     };
@@ -121,13 +147,22 @@ async fn handle(State(s): State<Arc<Inner>>, headers: HeaderMap, Json(body): Jso
         model: body["model"].as_str().unwrap_or_default().to_string(),
         inputs: inputs.clone(),
         dimensions: body["dimensions"].as_i64(),
-        authorization: headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(String::from),
+        authorization: headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
     });
     let fault = s.faults.lock().unwrap().pop_front();
-    if let Some(Fault::Status { code, body, retry_after }) = fault {
+    if let Some(Fault::Status {
+        code,
+        body,
+        retry_after,
+    }) = fault
+    {
         let mut r = (StatusCode::from_u16(code).unwrap(), body).into_response();
         if let Some(v) = retry_after {
-            r.headers_mut().insert(header::RETRY_AFTER, v.parse().unwrap());
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, v.parse().unwrap());
         }
         return r;
     }

@@ -12,6 +12,7 @@ name = "kg"
 lci-codegraph = { git = "https://github.com/ADORSYS-GIS/lci-codegraph", rev = "a031b0f9fb040720289c0a8a01d419bb630be985" }
 pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }
 tar = "0.4.46"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 flate2 = "1"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
@@ -24,3 +25,12 @@ chrono = { version = "0.4.45", features = ["serde"] }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 tracing = "0.1.44"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json"], optional = true }
+
+[features]
+# `kg::embed::mock`: deterministic OpenAI-compatible /embeddings server for tests (server crate: dev-dependency
+# `corntchap-kg = { path = "../kg", features = ["test-support"] }`).
+test-support = ["dep:axum"]
+
+[dev-dependencies]
+corntchap-kg = { path = ".", features = ["test-support"] }

@@ -28,11 +28,13 @@ pub async fn ensure(db: &PgPool, name: &str, dims: i32) -> Result<Model> {
     if !(1..=4000).contains(&dims) {
         bail!("embedding dims {dims} out of range 1..=4000 (HNSW on halfvec)");
     }
-    sqlx::query("insert into kg_models (name, dims) values ($1, $2) on conflict (name, dims) do nothing")
-        .bind(name)
-        .bind(dims)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "insert into kg_models (name, dims) values ($1, $2) on conflict (name, dims) do nothing",
+    )
+    .bind(name)
+    .bind(dims)
+    .execute(db)
+    .await?;
     let m = from_row(
         sqlx::query_as("select id, name, dims from kg_models where name = $1 and dims = $2")
             .bind(name)
@@ -48,15 +50,19 @@ pub async fn ensure(db: &PgPool, name: &str, dims: i32) -> Result<Model> {
     .execute(db)
     .await
     .ok();
-    sqlx::query(sqlx::AssertSqlSafe(index_ddl(&m))).execute(db).await?;
+    sqlx::query(sqlx::AssertSqlSafe(index_ddl(&m)))
+        .execute(db)
+        .await?;
     Ok(m)
 }
 
 pub async fn active(db: &PgPool) -> Result<Option<Model>> {
-    Ok(sqlx::query_as("select id, name, dims from kg_models where active")
-        .fetch_optional(db)
-        .await?
-        .map(from_row))
+    Ok(
+        sqlx::query_as("select id, name, dims from kg_models where active")
+            .fetch_optional(db)
+            .await?
+            .map(from_row),
+    )
 }
 
 /// Flips the active model (atomically; the unique partial index allows one).
@@ -84,7 +90,11 @@ mod tests {
 
     #[test]
     fn ddl_is_partial_expression_hnsw() {
-        let m = Model { id: 3, name: "x".into(), dims: 1024 };
+        let m = Model {
+            id: 3,
+            name: "x".into(),
+            dims: 1024,
+        };
         let d = index_ddl(&m);
         assert!(d.contains("kg_chunks_vec_m3"));
         assert!(d.contains("(embedding::halfvec(1024)) halfvec_cosine_ops"));
