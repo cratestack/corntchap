@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:18
+        image: pgvector/pgvector:0.8.7-pg18-trixie
         env:
           POSTGRES_USER: corn
           POSTGRES_PASSWORD: corn
