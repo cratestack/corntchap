@@ -27,6 +27,156 @@ pub struct Config {
     pub cloud_coalesce: Duration,
     /// Who a github-comment wake mentions when its target names nobody (`GITHUB_MENTION`).
     pub github_mention: String,
+    /// The code knowledge graph (docs/plans/knowledge-graph.md): worker, fetch and embedding settings.
+    pub kg: KgConfig,
+}
+
+/// Who runs the indexing loop of the server process (`KG_WORKER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KgWorkerMode {
+    /// `serve` runs the worker loop in-process (default: a one-binary install still indexes).
+    Inline,
+    /// Only a separate `corntchap kg-worker` indexes.
+    Off,
+}
+
+/// The embedding endpoint (`KG_EMBED_*`); without it everything works except the vector lane.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KgEmbed {
+    pub url: String,
+    pub model: String,
+    pub dims: Option<i32>,
+    pub api_key: Option<String>,
+    pub batch: usize,
+    pub concurrency: usize,
+    pub max_chars: usize,
+    pub query_prefix: String,
+}
+
+/// `KG_*` settings (plan section 8).
+#[derive(Clone, Debug)]
+pub struct KgConfig {
+    pub worker: KgWorkerMode,
+    pub concurrency: usize,
+    /// Where archives are downloaded (`KG_WORK_DIR`); the OS temp dir when unset.
+    pub work_dir: Option<std::path::PathBuf>,
+    pub max_archive_mb: u64,
+    pub max_files: usize,
+    pub index_timeout_min: u64,
+    pub ignore_globs: Vec<String>,
+    pub extract_pdfs: bool,
+    pub poll_minutes: u64,
+    pub orphan_days: i64,
+    pub exact_max: i64,
+    pub embed: Option<KgEmbed>,
+    /// Dev and tests: `norm_url -> directory` read instead of a forge (`KG_LOCAL_REPOS=norm_url=/path,...`).
+    pub local_repos: std::collections::HashMap<String, std::path::PathBuf>,
+}
+
+pub const DEFAULT_EMBED_QUERY_PREFIX: &str = "";
+
+impl Default for KgConfig {
+    fn default() -> Self {
+        KgConfig {
+            worker: KgWorkerMode::Inline,
+            concurrency: 1,
+            work_dir: None,
+            max_archive_mb: 512,
+            max_files: 50_000,
+            index_timeout_min: 30,
+            ignore_globs: vec![],
+            extract_pdfs: false,
+            poll_minutes: 30,
+            orphan_days: 7,
+            exact_max: 50_000,
+            embed: None,
+            local_repos: Default::default(),
+        }
+    }
+}
+
+/// `norm_url=/path` pairs separated by commas; a malformed pair is an error naming it.
+pub fn parse_local_repos(
+    s: &str,
+) -> Result<std::collections::HashMap<String, std::path::PathBuf>, String> {
+    let mut out = std::collections::HashMap::new();
+    for pair in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (url, path) = pair
+            .split_once('=')
+            .filter(|(u, p)| !u.trim().is_empty() && !p.trim().is_empty())
+            .ok_or_else(|| format!("KG_LOCAL_REPOS: {pair:?} is not norm_url=/path"))?;
+        out.insert(
+            crate::repos::normalize_git_url(url),
+            std::path::PathBuf::from(path.trim()),
+        );
+    }
+    Ok(out)
+}
+
+impl KgConfig {
+    /// Reads `KG_*` through `env` (the process environment in `main`, a map in tests). Unparseable numbers
+    /// keep their default; `KG_WORKER` other than `inline` or `off` is an error.
+    pub fn from_lookup(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        fn num<T: std::str::FromStr>(v: Option<String>, d: T) -> T {
+            v.and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+        }
+        let mut c = KgConfig::default();
+        c.worker = match env("KG_WORKER").as_deref().map(str::trim) {
+            None | Some("inline") => KgWorkerMode::Inline,
+            Some("off") => KgWorkerMode::Off,
+            Some(o) => anyhow::bail!("KG_WORKER is inline or off, not {o:?}"),
+        };
+        c.concurrency = num(env("KG_WORKER_CONCURRENCY"), c.concurrency).max(1);
+        c.work_dir = env("KG_WORK_DIR").map(Into::into);
+        c.max_archive_mb = num(env("KG_MAX_ARCHIVE_MB"), c.max_archive_mb).max(1);
+        c.max_files = num(env("KG_MAX_FILES"), c.max_files).max(1);
+        c.index_timeout_min = num(env("KG_INDEX_TIMEOUT_MIN"), c.index_timeout_min).max(1);
+        c.ignore_globs = env("KG_IGNORE_GLOBS")
+            .map(|g| {
+                g.split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        c.extract_pdfs = matches!(
+            env("KG_EXTRACT_PDFS").as_deref().map(str::trim),
+            Some("1" | "true" | "yes" | "on")
+        );
+        c.poll_minutes = num(env("KG_POLL_MINUTES"), c.poll_minutes).max(1);
+        c.orphan_days = num(env("KG_ORPHAN_DAYS"), c.orphan_days).max(0);
+        c.exact_max = num(env("KG_EXACT_MAX"), c.exact_max).max(0);
+        if let Some(l) = env("KG_LOCAL_REPOS") {
+            c.local_repos = parse_local_repos(&l).map_err(anyhow::Error::msg)?;
+        }
+        if let Some(url) = env("KG_EMBED_URL") {
+            let model = env("KG_EMBED_MODEL")
+                .ok_or_else(|| anyhow::anyhow!("KG_EMBED_MODEL is required with KG_EMBED_URL"))?;
+            let api_key = match env("KG_EMBED_API_KEY_FILE") {
+                Some(f) => Some(
+                    std::fs::read_to_string(&f)
+                        .map_err(|e| anyhow::anyhow!("KG_EMBED_API_KEY_FILE {f}: {e}"))?
+                        .trim()
+                        .to_string(),
+                ),
+                None => None,
+            };
+            c.embed = Some(KgEmbed {
+                url,
+                model,
+                dims: env("KG_EMBED_DIMS").and_then(|d| d.trim().parse().ok()),
+                api_key,
+                batch: num(env("KG_EMBED_BATCH"), 32usize).max(1),
+                concurrency: num(env("KG_EMBED_CONCURRENCY"), 2usize).max(1),
+                max_chars: num(env("KG_EMBED_MAX_CHARS"), 8000usize).max(1),
+                query_prefix: env("KG_EMBED_QUERY_PREFIX")
+                    .map(|p| p.replace("\\n", "\n"))
+                    .unwrap_or_else(|| DEFAULT_EMBED_QUERY_PREFIX.to_string()),
+            });
+        }
+        Ok(c)
+    }
 }
 
 /// The restaurant: the server itself as an actor (principal row of migration 0040). Events and comments
@@ -175,6 +325,7 @@ impl Config {
             cloud_sweep: Duration::from_secs(60),
             cloud_coalesce: Duration::from_secs(300),
             github_mention: DEFAULT_GITHUB_MENTION.into(),
+            kg: KgConfig::default(),
         }
     }
 }
@@ -309,5 +460,97 @@ impl AppState {
     pub async fn stopped(&self) {
         let mut rx = self.stopping.subscribe();
         let _ = rx.wait_for(|s| *s).await;
+    }
+}
+
+#[cfg(test)]
+mod kg_config_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> anyhow::Result<KgConfig> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        KgConfig::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn defaults_are_the_plans() {
+        let c = lookup(&[]).unwrap();
+        assert_eq!(c.worker, KgWorkerMode::Inline);
+        assert_eq!(
+            (
+                c.concurrency,
+                c.max_archive_mb,
+                c.max_files,
+                c.index_timeout_min
+            ),
+            (1, 512, 50_000, 30)
+        );
+        assert_eq!(
+            (c.poll_minutes, c.orphan_days, c.exact_max),
+            (30, 7, 50_000)
+        );
+        assert!(!c.extract_pdfs && c.embed.is_none() && c.local_repos.is_empty());
+    }
+
+    #[test]
+    fn settings_are_read_and_bad_numbers_keep_the_default() {
+        let c = lookup(&[
+            ("KG_WORKER", "off"),
+            ("KG_WORKER_CONCURRENCY", "3"),
+            ("KG_MAX_FILES", "many"),
+            ("KG_POLL_MINUTES", "5"),
+            ("KG_ORPHAN_DAYS", "1"),
+            ("KG_EXTRACT_PDFS", "true"),
+            ("KG_IGNORE_GLOBS", "vendor/**, *.min.js"),
+            ("KG_WORK_DIR", "/work"),
+        ])
+        .unwrap();
+        assert_eq!(c.worker, KgWorkerMode::Off);
+        assert_eq!(
+            (c.concurrency, c.max_files, c.poll_minutes, c.orphan_days),
+            (3, 50_000, 5, 1)
+        );
+        assert!(c.extract_pdfs);
+        assert_eq!(c.ignore_globs, vec!["vendor/**", "*.min.js"]);
+        assert_eq!(c.work_dir, Some("/work".into()));
+        assert!(lookup(&[("KG_WORKER", "sometimes")]).is_err());
+    }
+
+    #[test]
+    fn the_embedding_endpoint_needs_a_model() {
+        assert!(lookup(&[("KG_EMBED_URL", "http://tei/v1")]).is_err());
+        let c = lookup(&[
+            ("KG_EMBED_URL", "http://tei/v1"),
+            ("KG_EMBED_MODEL", "Qwen/Qwen3-Embedding-0.6B"),
+            ("KG_EMBED_DIMS", "1024"),
+            ("KG_EMBED_QUERY_PREFIX", "Query:\\n"),
+        ])
+        .unwrap();
+        let e = c.embed.unwrap();
+        assert_eq!(
+            (e.dims, e.batch, e.concurrency, e.max_chars),
+            (Some(1024), 32, 2, 8000)
+        );
+        assert_eq!(e.query_prefix, "Query:\n");
+    }
+
+    #[test]
+    fn local_repos_are_normalized_pairs() {
+        let m = parse_local_repos(
+            "https://github.com/Acme/Api.git=/srv/api, gitlab.example/x/y=/srv/y",
+        )
+        .unwrap();
+        assert_eq!(
+            m["github.com/acme/api"],
+            std::path::PathBuf::from("/srv/api")
+        );
+        assert_eq!(m.len(), 2);
+        assert!(parse_local_repos("no-equals").is_err());
+        assert!(parse_local_repos("=/x").is_err());
+        assert!(parse_local_repos("").unwrap().is_empty());
     }
 }

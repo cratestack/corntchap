@@ -38,6 +38,18 @@ pub struct Access {
     token: String,
 }
 
+impl Access {
+    /// The REST base of the connection that covers the repository (`https://api.github.com`).
+    pub fn api_url(&self) -> &str {
+        &self.conn.api_url
+    }
+
+    /// The installation token: send it only to [`Access::api_url`], never to another host.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
 fn host_of(web_url: &str) -> String {
     web_url
         .trim_start_matches("https://")

@@ -244,6 +244,8 @@ pub(crate) async fn insert_repo(
     .execute(&mut *c)
     .await?;
     sync_repo_url(c, project).await?;
+    // The graph of a repository every pot shares: queued once, whoever adds it (a `ready` one gets no job).
+    crate::kg::enqueue::enqueue(c, &norm, url, None, "repo_added", None).await?;
     Ok(json!({"name": name, "url": url, "default_branch": branch, "depends_on": []}))
 }
 
@@ -282,12 +284,14 @@ pub async fn remove_repo(db: &PgPool, p: &Principal, project: &str, name: &str) 
     let name = name.trim().to_lowercase();
     let mut tx = db.begin().await?;
     let (id, _) = admin::owned_project(&mut tx, p, project).await?;
-    let gone = sqlx::query("delete from project_repos where project_id = $1 and name = $2")
-        .bind(id)
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let norm: Option<String> = sqlx::query_scalar(
+        "delete from project_repos where project_id = $1 and name = $2 returning norm_url",
+    )
+    .bind(id)
+    .bind(&name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let gone = norm.is_some() as u64;
     if gone == 0 {
         return Err(Error::NotFound(format!(
             "the pot has no repository named {name}"
@@ -316,6 +320,9 @@ pub async fn remove_repo(db: &PgPool, p: &Principal, project: &str, name: &str) 
         .execute(&mut *tx)
         .await?;
     sync_repo_url(&mut tx, id).await?;
+    if let Some(norm) = &norm {
+        crate::kg::enqueue::orphan_if_unused(&mut tx, norm).await?;
+    }
     service::emit(
         &mut tx,
         Some(id),

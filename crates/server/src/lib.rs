@@ -12,6 +12,7 @@ pub mod error;
 pub mod files;
 pub mod forge;
 pub mod jobs;
+pub mod kg;
 pub mod mcp_compat;
 pub mod menus;
 pub mod my_work;
