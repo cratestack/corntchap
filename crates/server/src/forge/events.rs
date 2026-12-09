@@ -969,6 +969,25 @@ async fn pass_on_merge(c: &mut PgConnection, row: &Pr, ctx: Option<&Ctx>) -> Res
     Ok(())
 }
 
+/// Queues an index of `sha` when `norm_url` has a graph whose branch this push is to. True when it did.
+async fn index_push(c: &mut PgConnection, norm_url: &str, branch: &str, sha: &str) -> Result<bool> {
+    let repo: Option<(String,)> = sqlx::query_as(
+        "select url from kg_repos where norm_url = $1 and branch = $2 and state <> 'orphaned'",
+    )
+    .bind(norm_url)
+    .bind(branch)
+    .fetch_optional(&mut *c)
+    .await?;
+    let Some((url,)) = repo else {
+        return Ok(false);
+    };
+    Ok(
+        crate::kg::enqueue::enqueue(c, norm_url, &url, Some(sha), "push", None)
+            .await?
+            .is_some(),
+    )
+}
+
 /// A push to a branch: a followed PR whose head it is has new commits.
 async fn push(
     db: &PgPool,
@@ -982,6 +1001,9 @@ async fn push(
     };
     let mut tx = db.begin().await?;
     let c = &mut *tx;
+    // The code graph follows the forge's default branch: a push to it queues an index of that commit (a
+    // repository nobody follows is not in `kg_repos`, and a push to another branch does nothing here).
+    let indexing = Box::pin(index_push(c, &repo.norm_url, branch, sha)).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "select id from forge_prs where provider = $1 and lower(repo) = lower($2) and head_branch = $3 and state = 'open' and head_sha <> $4
          order by id for update",
@@ -1023,7 +1045,9 @@ async fn push(
         n += 1;
     }
     tx.commit().await?;
-    if n == 0 {
+    if n == 0 && indexing {
+        ok(format!("push to {branch}: code graph index queued"))
+    } else if n == 0 {
         ignored(format!("push to {branch}: no followed PR"))
     } else {
         ok(format!("push to {branch}: {n} PR(s) have new commits"))

@@ -1,0 +1,67 @@
+# Code-graph indexer (docs/plans/knowledge-graph.md). The server Deployment runs with KG_WORKER=off (patched in
+# kustomization.yaml), so indexing happens only here. Single replica: jobs are leased in Postgres, concurrency is KG_WORKER_CONCURRENCY.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kg-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kg-worker
+  template:
+    metadata:
+      labels:
+        app: kg-worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kg-worker
+          image: ghcr.io/cratestack/corntchap:latest   # same image as the server; kustomization.yaml pins the tag
+          args: ["kg-worker"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: corntchap-db-app, key: uri }
+            - name: KG_WORK_DIR
+              value: /work
+            - name: KG_WORKER_CONCURRENCY
+              value: "1"
+            - name: KG_MAX_ARCHIVE_MB
+              value: "512"
+            - name: KG_MAX_UNPACKED_MB
+              value: "2048"
+            - name: KG_MAX_FILES
+              value: "50000"
+            - name: KG_INDEX_TIMEOUT_MIN
+              value: "30"
+            # The worker reads only what indexing needs: the database (which holds the forge connections) and the
+            # KG_* settings above. KG_POLL_MINUTES, KG_ORPHAN_DAYS and KG_EXACT_MAX belong to the server (the leader polls
+            # and purges; searches run there), PUBLIC_URL and OIDC_* to nobody here.
+            # Embeddings (optional): uncomment with embeddings.yaml in kustomization.yaml. Unset = no vector lane.
+            # KG_EMBED_MODEL and KG_EMBED_DIMS must be the SAME on the server and here (the model is required with the
+            # URL); a process whose model is not the active one refuses to start (`corntchap kg-reembed` switches).
+            # - name: KG_EMBED_URL
+            #   value: http://tei/v1
+            # - name: KG_EMBED_MODEL
+            #   value: Qwen/Qwen3-Embedding-0.6B
+            # - name: KG_EMBED_DIMS
+            #   value: "1024"
+          volumeMounts:
+            - { name: work, mountPath: /work }
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { cpu: "2", memory: 3Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: work
+          emptyDir: { sizeLimit: 2Gi }   # archives are streamed here (cap KG_MAX_ARCHIVE_MB)

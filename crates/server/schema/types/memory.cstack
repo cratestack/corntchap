@@ -30,6 +30,74 @@ type MemoryView {
   rank Float?
   /// The body was cut to an excerpt: read it in full with get_memory.
   truncated Boolean?
+  /// Recall with a query: which lanes found it: text, vector. Empty for a memory added through a link and outside recall.
+  matched String[]
+  /// Recall: why it is here when it was not a hit itself: `<rel>:<key of the hit>` for a linked memory,
+  /// `supersedes:<key>` when it replaces a superseded hit.
+  via String?
+  /// Key of the memory that replaced this one (get_memory).
+  superseded_by String?
+  /// Keys of the memories this one is in conflict with (recall, get_memory); empty otherwise.
+  contradicts String[]
+  /// What this memory links to (get_memory; empty elsewhere).
+  links MemoryLinkView[]
+  /// The memories that link to this one (get_memory; empty elsewhere).
+  linked_from MemoryLinkView[]
+}
+
+/// One link of a memory, seen from that memory.
+type MemoryLinkView {
+  id String
+  /// relates_to, about, supersedes, contradicts or derived_from.
+  rel String
+  /// out: this memory links to the target; in: the memory named links to this one.
+  direction String
+  /// memory, task, repo, directory, file or symbol.
+  target_kind String
+  /// The target in the form link_memory takes: memory:<key>, task:PAY-3, repo:<alias>, file:<alias>:<path>, symbol:<alias>:<qual>.
+  to String
+  /// The other memory's key.
+  memory String?
+  title String?
+  task String?
+  /// The repository's alias in the pot (its url once it left the pot).
+  repo String?
+  path String?
+  /// Qualified name of the symbol.
+  symbol String?
+  note String?
+  /// agent, person, auto or migration.
+  origin String
+  created_by String?
+  created_at String
+  /// The repository left the pot, or the symbol is no longer in the latest index.
+  stale Boolean
+}
+
+/// A memory's links in both directions.
+type MemoryLinksView {
+  key String
+  links MemoryLinkView[]
+  linked_from MemoryLinkView[]
+}
+
+/// One step of a walk over the pantry graph.
+type MemoryEdgeView {
+  rel String
+  direction String
+  /// Hops from the memory the walk started at.
+  depth Int
+  /// memory, task, repo, directory, file or symbol.
+  target_kind String
+  /// The memory at the other end, with an excerpt (target_kind memory).
+  memory MemoryView?
+  task String?
+  repo String?
+  path String?
+  symbol String?
+  /// The memory this step hangs on, when it is not the start.
+  via String?
+  stale Boolean
 }
 
 /// A tag used in a pot's pantry, with how many memories carry it.

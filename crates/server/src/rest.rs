@@ -343,15 +343,16 @@ async fn claim_next(
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let menu = s(&b, "menu");
     let station = s(&b, "station");
-    ok(service::claim_next(
+    ok(Box::pin(service::claim_next(
         &st.db,
+        &st.config.kg,
         &p.worker()?,
         &k.to_uppercase(),
         &arr(&b, "labels"),
         menu.as_deref(),
         station.as_deref(),
         b["ttl_s"].as_f64(),
-    )
+    ))
     .await?)
 }
 async fn digest(
@@ -843,7 +844,16 @@ async fn pantry_list(
             .unwrap_or_default(),
         limit: q.get("limit").and_then(|v| v.parse().ok()),
     };
-    ok(pantry::recall(&st.db, &p, r).await?)
+    let expand = q.get("expand").is_none_or(|e| e != "false" && e != "0");
+    ok(Box::pin(pantry::recall_hybrid(
+        &st.db,
+        &st.config.kg,
+        &p,
+        r,
+        q.get("about").cloned(),
+        expand,
+    ))
+    .await?)
 }
 fn remember_body(project: String, key: Option<String>, b: &Value) -> Result<pantry::Remember> {
     Ok(pantry::Remember {
@@ -860,13 +870,39 @@ fn remember_body(project: String, key: Option<String>, b: &Value) -> Result<pant
         station: s(b, "station"),
     })
 }
+/// `about` as a comma separated string or an array of targets.
+fn about_list(b: &Value) -> Vec<String> {
+    match b.get("about") {
+        Some(Value::String(t)) => split_list(t),
+        Some(_) => arr(b, "about").iter().flat_map(|t| split_list(t)).collect(),
+        None => vec![],
+    }
+}
+fn split_list(t: &str) -> Vec<String> {
+    t.split(',')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+/// A save as the MCP `remember` does it: `about` and `supersedes` link, the embedding endpoint embeds.
+async fn save_memory(st: &AppState, p: &Principal, r: pantry::Remember, b: &Value) -> J {
+    ok(Box::pin(pantry::remember_hybrid(
+        &st.db,
+        &st.config.kg,
+        p,
+        r,
+        about_list(b),
+        s(b, "supersedes"),
+    ))
+    .await?)
+}
 async fn pantry_save(
     State(st): State<AppState>,
     Authn(p): Auth,
     Path(k): Path<String>,
     Json(b): Json<Value>,
 ) -> J {
-    ok(pantry::remember(&st.db, &p.worker()?, remember_body(k, None, &b)?).await?)
+    save_memory(&st, &p.worker()?, remember_body(k, None, &b)?, &b).await
 }
 async fn pantry_put(
     State(st): State<AppState>,
@@ -874,7 +910,7 @@ async fn pantry_put(
     Path((k, mk)): Path<(String, String)>,
     Json(b): Json<Value>,
 ) -> J {
-    ok(pantry::remember(&st.db, &p.worker()?, remember_body(k, Some(mk), &b)?).await?)
+    save_memory(&st, &p.worker()?, remember_body(k, Some(mk), &b)?, &b).await
 }
 async fn pantry_get(
     State(st): State<AppState>,
@@ -938,13 +974,14 @@ async fn task_claim(
 ) -> J {
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let station = s(&b, "station");
-    ok(service::claim_task(
+    ok(Box::pin(service::claim_task(
         &st.db,
+        &st.config.kg,
         &p.worker()?,
         &id,
         station.as_deref(),
         b["ttl_s"].as_f64(),
-    )
+    ))
     .await?)
 }
 async fn task_heartbeat(

@@ -1302,8 +1302,10 @@ async fn catch_up_gate(
     })))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn claim_next(
     db: &PgPool,
+    kg: &crate::state::KgConfig,
     p: &Principal,
     project: &str,
     labels: &[String],
@@ -1381,7 +1383,16 @@ pub async fn claim_next(
     let news = crate::pantry::news(&mut tx, p.id, pr.id).await?;
     let clock = stall_clock(&mut tx, id).await?;
     let memories = crate::pantry::relevant(&mut tx, pr.id, Some(id)).await?;
+    let query = crate::pantry::task_query(
+        t["title"].as_str().unwrap_or(""),
+        t["body"].as_str().unwrap_or(""),
+    );
     tx.commit().await?;
+    // by meaning too, when an embedding endpoint is configured (after the claim: no network inside it)
+    let memories = Box::pin(crate::pantry::add_vector_lane(
+        db, kg, pr.id, &query, memories,
+    ))
+    .await;
     let mut v = with_news(lease_view(t, epoch, exp, clock), news);
     with_memories(&mut v, memories);
     with_lapse(&mut v, lapse);
@@ -1582,6 +1593,7 @@ fn with_news(mut v: Value, news: Value) -> Value {
 
 pub async fn claim_task(
     db: &PgPool,
+    kg: &crate::state::KgConfig,
     p: &Principal,
     r: &str,
     station: Option<&str>,
@@ -1709,7 +1721,19 @@ pub async fn claim_task(
     let news = crate::pantry::news(&mut tx, p.id, t.project_id).await?;
     let clock = stall_clock(&mut tx, t.id).await?;
     let memories = crate::pantry::relevant(&mut tx, t.project_id, Some(t.id)).await?;
+    let query = crate::pantry::task_query(
+        out["title"].as_str().unwrap_or(""),
+        out["body"].as_str().unwrap_or(""),
+    );
     tx.commit().await?;
+    let memories = Box::pin(crate::pantry::add_vector_lane(
+        db,
+        kg,
+        t.project_id,
+        &query,
+        memories,
+    ))
+    .await;
     let mut v = with_news(lease_view(out, epoch, exp, clock), news);
     if let Some(w) = warning {
         v["warning"] = json!(w);

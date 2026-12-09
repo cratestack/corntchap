@@ -31,7 +31,7 @@ services:
       start_period: 20s
 
   db:
-    image: postgres:18
+    image: pgvector/pgvector:0.8.7-pg18-trixie   # postgres:18 + pgvector (docs/plans/knowledge-graph.md)
     environment:
       POSTGRES_USER: corn
       POSTGRES_PASSWORD: corn
@@ -56,6 +56,22 @@ services:
       interval: 3s
       timeout: 3s
       retries: 30
+
+  embeddings:   # optional embedding server for the code graph's vector lane: `docker compose --profile embeddings up -d embeddings`
+    profiles: ["embeddings"]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1
+    command: ["--model-id", "Qwen/Qwen3-Embedding-0.6B", "--port", "80"]
+    environment:
+      HF_HOME: /data
+      HUGGINGFACE_HUB_CACHE: /data
+    ports: ["127.0.0.1:${EMBED_PORT:-8081}:80"]
+    volumes: ["embedcache:/data"]   # the model is downloaded once
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:80/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
 
   corntchap:
     build:
@@ -86,3 +102,4 @@ services:
 volumes:
   pgdata:
   rustfsdata:
+  embedcache:

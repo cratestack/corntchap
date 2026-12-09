@@ -11,6 +11,8 @@ default = ["console"]
 console = ["dep:rust-embed"]
 
 [dependencies]
+corntchap-kg = { path = "../kg" }
+lci-codegraph = { git = "https://github.com/ADORSYS-GIS/lci-codegraph", rev = "a031b0f9fb040720289c0a8a01d419bb630be985" }
 cratestack = { package = "cratestack-pg", version = "0.20.6", features = ["mcp"] }
 authkestra = { version = "0.15.3", features = ["axum", "oidc", "resource"] }
 async-trait = "0.1"
@@ -46,3 +48,4 @@ unicode-segmentation = "1.13.3"
 unicode-properties = "0.1.5"
 
 [dev-dependencies]
+corntchap-kg = { path = "../kg", features = ["test-support"] }

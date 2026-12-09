@@ -39,6 +39,7 @@ import { Markdown } from "./markdown";
 import { TagInput } from "./tag-input";
 import { FilterBar, type FacetDef, type FacetOption } from "./filter-bar";
 import { ListPage } from "./list-page";
+import { MemoryLinksSection } from "./memory-links";
 
 // ---------------------------------------------------------------- kinds
 
@@ -283,6 +284,16 @@ function MemoryBody({ potKey, memoryKey, onClose }: { potKey: string; memoryKey:
       { replace: false },
     );
 
+  const openMemory = (key: string) =>
+    setParams(
+      (p) => {
+        const n = new URLSearchParams(p);
+        n.set("memory", key);
+        return n;
+      },
+      { replace: false },
+    );
+
   async function forget() {
     setBusy(true);
     try {
@@ -385,6 +396,7 @@ function MemoryBody({ potKey, memoryKey, onClose }: { potKey: string; memoryKey:
               <dd className="font-mono text-[12px]">r{m.revision}</dd>
             </dl>
           </section>
+          <MemoryLinksSection potKey={potKey} memory={m} onMemory={openMemory} onTask={openTask} />
         </div>
       )}
 

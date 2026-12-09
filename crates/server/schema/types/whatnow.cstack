@@ -122,6 +122,8 @@ type WhatNowView {
   guide String?
   /// The restaurant (the server itself) decided to hold you back (no more wakes, a task skipped for you): its sentence, until you claim something.
   restaurant String?
+  /// The code graph of the station's repository: its state and commit, and to use code_search.
+  code String?
   /// ONE sentence: what to do now.
   next String
 }

@@ -1,0 +1,50 @@
+# OPTIONAL embedding server (text-embeddings-inference, OpenAI-compatible /v1/embeddings) for the code graph's vector
+# lane. Not in kustomization.yaml by default: uncomment it there and set KG_EMBED_URL on kg-worker (and the server).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tei
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tei
+  template:
+    metadata:
+      labels:
+        app: tei
+    spec:
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tei
+          image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1
+          args: ["--model-id", "Qwen/Qwen3-Embedding-0.6B", "--port", "80"]
+          env:
+            - { name: HF_HOME, value: /data }
+            - { name: HUGGINGFACE_HUB_CACHE, value: /data }
+          ports:
+            - { name: http, containerPort: 80 }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+            limits: { memory: 4Gi }
+          volumeMounts:
+            - { name: cache, mountPath: /data }
+      volumes:
+        - name: cache
+          emptyDir: {}   # the model (~1.2 GiB) is re-downloaded on pod restart; use a PVC to keep it
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tei
+spec:
+  selector:
+    app: tei
+  ports:
+    - { name: http, port: 80, targetPort: http }

@@ -50,6 +50,9 @@ pub fn spawn_listener(state: AppState) {
     });
 }
 
+/// How often the leader embeds memories that are dirty.
+const MEMORY_EMBED_EVERY: Duration = Duration::from_secs(30);
+
 /// Leader election by Postgres advisory lock; the lock dies with its connection.
 pub fn spawn_leader(state: AppState) {
     tokio::spawn(async move {
@@ -92,6 +95,10 @@ async fn run_jobs(state: AppState) {
             if let Err(e) = nudge_unanswered(&s).await {
                 tracing::warn!("comment nudges: {e}");
             }
+            // code-graph jobs whose worker stopped heartbeating go back to the queue
+            if let Err(e) = crate::kg::worker::reap_leases(&s.db).await {
+                tracing::warn!("kg lease reaper: {e}");
+            }
             n += 1;
             if n % 240 == 1
                 && let Err(e) = retain(&s).await
@@ -122,9 +129,38 @@ async fn run_jobs(state: AppState) {
             }
         }
     };
+    // Missed webhooks, and repositories the App does not cover: read their heads every KG_POLL_MINUTES.
+    let k = state.clone();
+    let kg_poll = async move {
+        let every = Duration::from_secs(60 * k.config.kg.poll_minutes.max(1));
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            tick.tick().await;
+            match crate::kg::worker::poll_heads(&k).await {
+                Ok(n) if n > 0 => tracing::info!("kg poll: {n} repositories moved"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("kg poll: {e}"),
+            }
+        }
+    };
+    // Memories saved over REST or by `complete` are embedded here (saves over MCP embed at once, within a
+    // deadline; a recall never embeds, this does what is left, oldest first): every 30 s, one replica.
+    let e = state.clone();
+    let embed_memories = async move {
+        let mut tick = tokio::time::interval(MEMORY_EMBED_EVERY);
+        loop {
+            tick.tick().await;
+            let n = crate::memory_links::embed_pending(&e.db, &e.config.kg).await;
+            if n > 0 {
+                tracing::debug!("pantry: embedded {n} memories");
+            }
+        }
+    };
     tokio::select! {
         _ = reaper => {},
         _ = files => {},
+        _ = kg_poll => {},
+        _ = embed_memories => {},
         _ = async move {
             let (dispatcher, failures) = Dispatcher::new(state);
             dispatcher.run(failures).await
@@ -363,6 +399,15 @@ pub async fn retain(state: &AppState) -> Result<(), sqlx::Error> {
     .execute(&state.db)
     .await?;
     crate::usage::prune(state).await?;
+    // Code graph: repositories no pot has any more go after KG_ORPHAN_DAYS, finished jobs after 30 days.
+    match crate::kg::enqueue::purge_orphans(&state.db, state.config.kg.orphan_days).await {
+        Ok(n) if n > 0 => tracing::info!("kg: purged {n} orphaned repositories"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("kg orphan purge: {e}"),
+    }
+    if let Err(e) = crate::kg::enqueue::retain_jobs(&state.db).await {
+        tracing::warn!("kg job retention: {e}");
+    }
     // Cloud runs (stations) that ended are kept as long as the events that mention them.
     sqlx::query(
         "delete from stations where kind = 'cloud-run' and ended_at < now() - interval '90 days'",

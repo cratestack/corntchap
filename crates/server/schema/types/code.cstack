@@ -1,0 +1,227 @@
+part of "../corntchap.cstack"
+
+// The code graph of a pot's repositories (src/code_tools.rs, crates/kg).
+
+/// What the answer was read from: one repository's indexed commit.
+type CodeIndex {
+  /// The repository's alias in the pot.
+  repo String
+  /// The indexed commit of the repository's main branch; your branch may differ. Absent until the first index.
+  sha String?
+  /// RFC 3339.
+  indexed_at String?
+  /// queued (not indexed yet, or waiting), indexing, ready, failed, or no_access (the graph belongs to another team).
+  state String
+  /// A newer commit is queued or being indexed.
+  stale Boolean
+}
+
+type LanguageCount {
+  language String
+  files Int
+}
+
+/// A definition: a function, a type, a doc section, a file.
+type SymbolView {
+  /// The symbol's stable name (its qual); pass it as `symbol` to the other code tools.
+  id String
+  kind String
+  name String
+  /// Absent for routes and services.
+  path String?
+  start_line Int?
+  end_line Int?
+  signature String?
+  /// How many symbols call or reference it.
+  fan_in Int
+  /// How many it calls or references.
+  fan_out Int
+}
+
+/// A doc section that mentions or links to a symbol.
+type CodeDocRef {
+  path String?
+  start_line Int?
+  end_line Int?
+  /// Install > Shell completions
+  heading String?
+  /// The section's own id.
+  symbol String
+}
+
+/// A memory of this pot linked to the code (about=file:/symbol:).
+type CodeMemory {
+  key String
+  title String
+  kind String?
+}
+
+/// One search result.
+type CodeHit {
+  repo String
+  /// symbol, chunk or section.
+  kind String
+  path String?
+  start_line Int?
+  end_line Int?
+  symbol SymbolView?
+  /// The doc section's heading path.
+  heading String?
+  /// At most 400 characters.
+  excerpt String
+  score Float
+  /// The lanes that found it: text, vector, name.
+  matched String[]
+  /// With expand: who calls the symbol (at most 5).
+  callers SymbolView[]
+  /// With expand: what the symbol calls (at most 5).
+  callees SymbolView[]
+}
+
+type CodeSearchView {
+  /// One per repository searched.
+  index CodeIndex[]
+  items CodeHit[]
+}
+
+/// A symbol with its surroundings.
+type SymbolDetail {
+  /// Absent while the repository is not indexed yet.
+  symbol SymbolView?
+  /// The file, class or section that contains it.
+  container SymbolView?
+  /// Its code, at most 8000 characters.
+  body String?
+  truncated Boolean
+  /// At most 10, best first.
+  callers SymbolView[]
+  callees SymbolView[]
+  /// Its members, at most 30, in source order.
+  members SymbolView[]
+  docs CodeDocRef[]
+  memories CodeMemory[]
+  index CodeIndex
+}
+
+/// One symbol reached by a walk.
+type NeighborView {
+  symbol SymbolView
+  /// The relation of the edge that led here: calls, contains, method, imports, references, mentions, links_to.
+  rel String
+  /// in (it points at the start) or out (the start points at it).
+  direction String
+  /// Edges from the start; 1 is a direct neighbour.
+  depth Int
+  /// The symbol the walk came from.
+  via String
+}
+
+type CodePathView {
+  found Boolean
+  from SymbolView?
+  /// The symbols after `from`, each with the edge that led to it; empty when from and to are the same.
+  hops NeighborView[]
+  /// Nodes looked at (at most 20000).
+  explored Int
+  index CodeIndex
+}
+
+/// A directory or file inside the explained directory.
+type CodeChild {
+  path String
+  /// module or file.
+  kind String
+  files Int
+  symbols Int
+  lines Int
+}
+
+/// A symbol a directory is entered through.
+type CodeEntry {
+  id String
+  kind String
+  /// route, main or called_from_outside.
+  why String
+  /// For called_from_outside: how many outside symbols call it.
+  callers Int?
+}
+
+/// Calls between directories.
+type CodeModuleLink {
+  path String
+  calls Int
+}
+
+type CodeExplainView {
+  /// "" for the repository, a directory or file path, or a symbol's id.
+  target String
+  /// repo, module, file or symbol.
+  kind String
+  /// What it is for, when a model wrote one (summary_source model).
+  summary String?
+  summary_source String?
+  files Int
+  symbols Int
+  lines Int
+  langs LanguageCount[]
+  /// The most important symbols, at most 15.
+  top SymbolView[]
+  /// Where execution or other directories enter.
+  entry CodeEntry[]
+  /// Directories it calls into.
+  deps CodeModuleLink[]
+  /// Directories that call into it.
+  used_by CodeModuleLink[]
+  /// Sub-directories, then files, at most 50.
+  children CodeChild[]
+  more_children Boolean
+  docs CodeDocRef[]
+  /// For a symbol target.
+  symbol SymbolDetail?
+  /// What agents of this pot learned about it (remember about=...).
+  memories CodeMemory[]
+  index CodeIndex
+}
+
+/// A repository's code graph: what is indexed and how it is going.
+type RepoIndexView {
+  /// The alias in the pot.
+  repo String
+  url String
+  /// The branch indexed.
+  branch String?
+  /// queued, indexing, ready, failed, or no_access (a private repository whose graph belongs to another team).
+  state String
+  /// The indexed commit.
+  sha String?
+  /// RFC 3339.
+  indexed_at String?
+  files Int
+  symbols Int
+  chunks Int
+  /// Chunks with a vector; fewer than chunks while the embedding endpoint was down.
+  embedded Int
+  languages LanguageCount[]
+  /// Why the last index failed.
+  error String?
+  /// no_access, unsupported_host, too_large, too_many_files, fetch, parse_timeout, gave_up or db.
+  error_reason String?
+  /// The commit waiting to be indexed.
+  queued_sha String?
+  /// How many of the pots you can see have this repository (the graph is shared).
+  shared_pots Int
+}
+
+/// Who may read a repository's code graph after a share.
+type RepoShareView {
+  /// The repository (host/owner/name).
+  repo String
+  /// The team that was given access.
+  team String
+  /// false: the team could read the graph already.
+  added Boolean
+  /// The repository is public: every pot that has it may read it, shared or not.
+  public Boolean
+  /// Every team that may read the graph (a public repository needs none).
+  teams String[]
+}

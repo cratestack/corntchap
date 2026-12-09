@@ -87,6 +87,7 @@ deps:
 setup: deps infra
     {{load}} cargo run -q -p corntchap -- migrate
     @{{load}} echo "Postgres: 127.0.0.1:$PG_PORT   Keycloak: http://localhost:$KC_PORT (users admin/admin, dev/dev)   server: $PUBLIC_URL"
+    @echo "Embeddings (optional, code-graph vector search): docker compose --profile embeddings up -d embeddings, then set KG_EMBED_URL=http://127.0.0.1:${EMBED_PORT:-8081}/v1 KG_EMBED_MODEL=Qwen/Qwen3-Embedding-0.6B in .env"
 
 # Create the local admin (no OIDC link; a random kitchen handle unless you pass one: `just init chef-one`) and sign the CLI in
 # with its 7-day bootstrap token. People who sign in through the browser are separate accounts (the dev realm's `admin` user
