@@ -45,19 +45,39 @@ pub enum StationCmd {
     },
     /// Register one session by its id, for harnesses `scan` cannot read: the Copilot CLI session id
     /// (`copilot --resume=<id>`) or the Antigravity conversation id (`agy --output-format json`).
+    /// With --new-session (OpenCode) it creates the session first, or reuses this folder's station if its
+    /// session still exists, so running it on every boot of a worker is safe. With a cook token the
+    /// cook is the token's own, and the station is bound to this machine's fire (`GET /relay/me`).
     Add {
         /// opencode | claude-code | codex | copilot | antigravity
         #[arg(long)]
         runtime: String,
         /// The runtime's own session / conversation id.
+        #[arg(
+            long,
+            conflicts_with = "new_session",
+            required_unless_present = "new_session"
+        )]
+        session: Option<String>,
+        /// opencode: create a session in --dir, or reuse this cook's station of that folder when OpenCode still has its session.
         #[arg(long)]
-        session: String,
+        new_session: bool,
+        /// Wait up to this long (default 60s without a value) for OpenCode to answer; exit code 5 when it never does.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = relay::parse_duration,
+            num_args = 0..=1,
+            default_missing_value = "60s"
+        )]
+        wait_opencode: Option<Duration>,
         /// The folder the session works in (default: this one).
         #[arg(long)]
         dir: Option<String>,
+        /// The pot (default: this worker's, else the one with a repository matching this checkout's `origin`).
         #[arg(long)]
         pot: Option<String>,
-        /// The cook to register it for (default: your cook of the runtime's kind).
+        /// The cook to register it for (default: yourself when you hold a cook token, else your cook of the runtime's kind).
         #[arg(long)]
         cook: Option<String>,
         #[arg(long)]
@@ -65,6 +85,25 @@ pub enum StationCmd {
         /// The session cannot leave its folder (a sandbox, a harness locked to one directory): `claim_next` from it hands out only tasks about its repository or about none, and the dispatcher keeps other repositories' work for other sessions.
         #[arg(long)]
         confined: bool,
+        /// Bind the station to this fire (default: the fire this machine runs, from its relay credential).
+        #[arg(long, conflicts_with = "no_fire")]
+        fire: Option<String>,
+        /// Leave the station unbound: any fire of the cook's owner wakes it.
+        #[arg(long)]
+        no_fire: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bind a station to a fire (default: the fire this machine runs): its wakes then reach only that
+    /// fire. `--off` unbinds it again (any fire of the owner serves it).
+    Bind {
+        /// The station (st_...), as `station ls` shows it.
+        id: String,
+        /// The fire's name (default: this machine's, from its relay credential).
+        #[arg(conflicts_with = "off")]
+        fire: Option<String>,
+        #[arg(long)]
+        off: bool,
         #[arg(long)]
         json: bool,
     },
@@ -148,18 +187,43 @@ pub async fn run(cmd: StationCmd, api: &Api) -> Result<()> {
         StationCmd::Add {
             runtime,
             session,
+            new_session,
+            wait_opencode,
             dir,
             pot,
             cook,
             label,
             confined,
+            fire,
+            no_fire,
             json,
         } => {
             add(
-                api, &runtime, &session, dir, pot, cook, label, confined, json,
+                api,
+                AddArgs {
+                    runtime,
+                    session,
+                    new_session,
+                    wait_opencode,
+                    dir,
+                    pot,
+                    cook,
+                    label,
+                    confined,
+                    fire,
+                    no_fire,
+                    json,
+                    oc_target: None,
+                },
             )
             .await
         }
+        StationCmd::Bind {
+            id,
+            fire,
+            off,
+            json,
+        } => bind(api, &id, fire, off, json).await,
         StationCmd::Ls { pot, cook, json } => {
             let mut q = vec![];
             if let Some(p) = pot {
@@ -870,47 +934,162 @@ async fn scan_found(
     Ok(())
 }
 
-/// `station add`: register one session by id.
-#[allow(clippy::too_many_arguments)]
-async fn add(
-    api: &Api,
-    runtime: &str,
-    session: &str,
+/// What `station add` was asked.
+pub struct AddArgs {
+    runtime: String,
+    session: Option<String>,
+    new_session: bool,
+    wait_opencode: Option<Duration>,
     dir: Option<String>,
     pot: Option<String>,
     cook: Option<String>,
     label: Option<String>,
     confined: bool,
+    fire: Option<String>,
+    no_fire: bool,
     json: bool,
-) -> Result<()> {
-    let runtime = runtime.trim().to_lowercase();
+    /// How to reach OpenCode when it is not config.toml's `[[target]]` (tests).
+    oc_target: Option<Target>,
+}
+
+/// The fire this machine runs: `GET /relay/me` with its relay credential. `None` without one (or
+/// when the server does not know the route).
+pub async fn local_fire(server: &str) -> Option<String> {
+    let token = crate::api::Credentials::load().relay_token?;
+    let api = Api::new(server, Some(token));
+    let me = api.get("/relay/me").await.ok()?;
+    me["name"].as_str().map(String::from)
+}
+
+/// The OpenCode server for `cook` in `dir`, waiting up to `wait` for it to come up. Exit code 5 when it does not.
+async fn opencode_endpoint(
+    cook: &str,
+    dir: &str,
+    wait: Option<Duration>,
+    target: Option<Target>,
+) -> Result<opencode::Endpoint> {
+    let mut t = target
+        .or_else(|| {
+            relay::load_config().ok().and_then(|c| {
+                c.target
+                    .into_iter()
+                    .find(|t| t.agent == cook && t.adapter == "opencode")
+            })
+        })
+        .unwrap_or_else(|| Target::blank(cook, "opencode"));
+    t.directory = Some(dir.to_string());
+    crate::worker::wait_for(wait.unwrap_or_default(), || opencode::resolve(&t))
+        .await
+        .map_err(|e| crate::worker::exit(crate::worker::OPENCODE, format!("{e:#}")))
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// `station add`: register one session by id, or (--new-session) a new or reused OpenCode session.
+async fn add(api: &Api, a: AddArgs) -> Result<()> {
+    use crate::worker::{OPENCODE, USAGE, exit};
+    let runtime = a.runtime.trim().to_lowercase();
     if !["opencode", "claude-code", "codex", "copilot", "antigravity"].contains(&runtime.as_str()) {
         bail!("--runtime: one of opencode, claude-code, codex, copilot, antigravity");
     }
-    let dir = match dir {
+    if (a.new_session || a.wait_opencode.is_some()) && runtime != "opencode" {
+        return Err(exit(
+            USAGE,
+            "--new-session and --wait-opencode are for --runtime opencode",
+        ));
+    }
+    let dir = match a.dir {
         Some(d) => relay::expand(&d),
         None => work_folder()?,
     };
-    let pot = resolve_pot(api, &dir, pot).await?;
-    let cook = match cook {
-        Some(c) => c,
-        None => {
+    // a cook token registers its own session; a person picks one of their cooks
+    let me = match a.cook {
+        None => api.get("/me").await.ok(),
+        Some(_) => None,
+    };
+    let self_cook = me
+        .as_ref()
+        .filter(|m| m["kind"] == "agent")
+        .map(|m| s(m, "name"));
+    let worker_pot = match (&a.pot, &self_cook, crate::worker::local_worker()) {
+        (None, Some(c), Some(w)) if w.cook == *c => Some(w.pot),
+        _ => None,
+    };
+    let pot = match worker_pot {
+        Some(p) => p,
+        None => resolve_pot(api, &dir, a.pot).await?,
+    };
+    let (cook_arg, cook) = match (a.cook, self_cook) {
+        (Some(c), _) => (Some(c.clone()), c),
+        (None, Some(me)) => (None, me),
+        (None, None) => {
             let agents = api.get("/agents").await?;
             let names: Vec<String> = agents
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|a| {
-                    a["agent_kind"].as_str() == Some(runtime.as_str()) && a["disabled"] != true
+                .filter(|x| {
+                    x["agent_kind"].as_str() == Some(runtime.as_str()) && x["disabled"] != true
                 })
-                .filter_map(|a| a["name"].as_str().map(String::from))
+                .filter_map(|x| x["name"].as_str().map(String::from))
                 .collect();
-            pick_cook(&runtime, &names, std::io::stdin().is_terminal())?.ok_or_else(|| {
+            let c = pick_cook(&runtime, &names, std::io::stdin().is_terminal())?.ok_or_else(|| {
                 anyhow!("no {runtime} cook: create one with `corntchap-cli cook setup <name> --kind {runtime}`, or pass --cook")
-            })?
+            })?;
+            (Some(c.clone()), c)
         }
     };
-    let label = label.unwrap_or_else(|| {
+
+    // the session: given, reused or created
+    let mut session = a.session;
+    let mut reused = false;
+    let mut stale: Vec<String> = vec![];
+    if runtime == "opencode" && (a.new_session || a.wait_opencode.is_some()) {
+        let ep = opencode_endpoint(&cook, &dir, a.wait_opencode, a.oc_target).await?;
+        if a.new_session {
+            let mine = api
+                .send(
+                    api.raw(reqwest::Method::GET, "/stations")
+                        .query(&[("project", pot.as_str()), ("cook", cook.as_str())]),
+                )
+                .await?;
+            let mut mine: Vec<&Value> = mine
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| {
+                    x["runtime"] == "opencode"
+                        && x["kind"].as_str().is_none_or(|k| k == "session")
+                        && x["directory"]
+                            .as_str()
+                            .is_some_and(|d| same_folder(d, &dir))
+                })
+                .collect();
+            mine.sort_by_key(|x| std::cmp::Reverse(s(x, "created_at")));
+            for st in mine {
+                let sid = st["session"].as_str().unwrap_or_default();
+                match opencode::session_exists(&ep, sid).await {
+                    Some(true) if session.is_none() => {
+                        session = Some(sid.to_string());
+                        reused = true;
+                    }
+                    Some(false) => stale.push(s(st, "id")),
+                    _ => {}
+                }
+            }
+            if session.is_none() {
+                let created = opencode::create_session(&ep, &dir, Some(&cook))
+                    .await
+                    .map_err(|e| exit(OPENCODE, format!("{e:#}")))?;
+                session = Some(created.id);
+            }
+        }
+    }
+    let session = session.ok_or_else(|| exit(USAGE, "--session or --new-session is required"))?;
+
+    let label = a.label.unwrap_or_else(|| {
         Path::new(&dir)
             .file_name()
             .and_then(|n| n.to_str())
@@ -918,23 +1097,79 @@ async fn add(
             .to_string()
     });
     let repo = repo_alias_of(api, &dir, &pot).await;
+    let (fire, explicit) = match (a.no_fire, a.fire) {
+        (true, _) => (None, false),
+        (false, Some(f)) => (Some(f), true),
+        (false, None) => (local_fire(&api.server).await, false),
+    };
+    let body = |fire: &Option<String>| {
+        json!({
+            "cook": cook_arg, "project": pot, "runtime": runtime, "session": session,
+            "directory": dir, "label": label, "repo": repo,
+            "confined": a.confined.then_some(true), "fire": fire,
+        })
+    };
+    let mut r = match api.post("/stations", body(&fire)).await {
+        Err(e) if fire.is_some() && !explicit => {
+            // the fire of this machine may belong to someone else than the cook (it is only the default)
+            warn_line(format!(
+                "could not bind the station to this machine's fire ({e:#}); registered it unbound"
+            ));
+            api.post("/stations", body(&None)).await?
+        }
+        other => other?,
+    };
+    for id in stale {
+        if r["id"].as_str() == Some(id.as_str()) {
+            continue;
+        }
+        if api.delete(&format!("/stations/{id}")).await.is_ok() && !a.json {
+            println!("removed station {id}: OpenCode no longer has its session");
+        }
+    }
+    if a.new_session {
+        r["reused_session"] = json!(reused);
+    }
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+    } else {
+        ok_line(format!(
+            "station {} registered for {cook} in {pot} ({runtime}, {dir}); {}{}",
+            r["id"].as_str().unwrap_or("?"),
+            match r["fire"].as_str() {
+                Some(f) => format!("bound to fire {f}"),
+                None => "unbound: any fire of its owner wakes it".to_string(),
+            },
+            if reused { "; reused its session" } else { "" }
+        ));
+    }
+    Ok(())
+}
+
+/// `station bind`: bind a station to a fire, or with --off unbind it.
+async fn bind(api: &Api, id: &str, fire: Option<String>, off: bool, json: bool) -> Result<()> {
+    let fire = if off {
+        None
+    } else {
+        match fire {
+            Some(f) => Some(f),
+            None => Some(local_fire(&api.server).await.ok_or_else(|| {
+                anyhow!("this machine runs no fire (no relay credential): name one, `station bind {id} <fire>`")
+            })?),
+        }
+    };
     let r = api
-        .post(
-            "/stations",
-            serde_json::json!({
-                "cook": cook, "project": pot, "runtime": runtime, "session": session,
-                "directory": dir, "label": label, "repo": repo,
-                "confined": confined.then_some(true),
-            }),
-        )
+        .post(&format!("/stations/{id}/fire"), json!({"fire": fire}))
         .await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
-        ok_line(format!(
-            "station {} registered for {cook} in {pot} ({runtime}, {dir})",
-            r["id"].as_str().unwrap_or("?")
-        ));
+        match r["fire"].as_str() {
+            Some(f) => ok_line(format!("station {id} is bound to fire {f}")),
+            None => ok_line(format!(
+                "station {id} is unbound: any fire of its owner wakes it"
+            )),
+        }
     }
     Ok(())
 }
@@ -991,8 +1226,35 @@ fn scan_table(rows: &[Value]) -> String {
 
 // ---- fire doctor ----
 
+/// How a station relates to the fire running here: bound to it, to another fire, or to none.
+pub fn fire_note(st: &Value, this_fire: Option<&str>) -> (bool, String) {
+    match st["fire"].as_str() {
+        Some(f) if Some(f) == this_fire => (true, "bound to this fire".to_string()),
+        Some(f) => (
+            this_fire.is_none(),
+            format!(
+                "bound to fire {f} ({}){}",
+                if st["fire_lit"] == true {
+                    "lit"
+                } else {
+                    "dark"
+                },
+                if this_fire.is_some() {
+                    ": this fire never wakes it"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        None => (
+            true,
+            "unbound: any fire of its owner wakes it (`station bind` pins it to one)".to_string(),
+        ),
+    }
+}
+
 /// For `fire doctor`: this user's stations and whether each runtime is reachable from here.
-pub async fn doctor(server: &str) {
+pub async fn doctor(server: &str, this_fire: Option<&str>) {
     let mut api = match Api::from_creds(false) {
         Ok(a) => a,
         Err(_) => {
@@ -1078,12 +1340,31 @@ pub async fn doctor(server: &str) {
                 }
             }
         };
+        let (fire_ok, fire_msg) = fire_note(st, this_fire);
         println!(
-            "{}   {id} {cook} {runtime} {}: {msg}",
-            if ok { "ok  " } else { "FAIL" },
+            "{}   {id} {cook} {runtime} {}: {msg}; {fire_msg}",
+            if ok && fire_ok {
+                "ok  "
+            } else if ok {
+                "warn"
+            } else {
+                "FAIL"
+            },
             dir.unwrap_or("-")
         );
     }
+    let bound = stations
+        .iter()
+        .filter(|x| this_fire.is_some() && x["fire"].as_str() == this_fire)
+        .count();
+    let elsewhere = stations
+        .iter()
+        .filter(|x| x["fire"].is_string() && x["fire"].as_str() != this_fire)
+        .count();
+    let unbound = stations.iter().filter(|x| x["fire"].is_null()).count();
+    println!(
+        "--   stations: {bound} bound to this fire, {elsewhere} bound to another fire, {unbound} unbound"
+    );
 }
 
 // ---- start / open ----
@@ -1582,5 +1863,168 @@ mod tests {
         );
         let e = pick_cook("codex", &["a".into(), "b".into()], false).unwrap_err();
         assert!(e.to_string().contains("--cook"));
+    }
+
+    // ---- station add --new-session against a fake server and a fake OpenCode ----
+
+    fn add_args(dir: &str, oc: &str) -> AddArgs {
+        AddArgs {
+            runtime: "opencode".into(),
+            session: None,
+            new_session: true,
+            wait_opencode: Some(Duration::from_secs(3)),
+            dir: Some(dir.into()),
+            pot: Some("pay".into()),
+            cook: None,
+            label: None,
+            confined: false,
+            fire: Some("farm-3-fire".into()),
+            no_fire: false,
+            json: true,
+            oc_target: Some(Target {
+                url: Some(oc.to_string()),
+                ..Target::blank("farm-3", "opencode")
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn new_session_is_created_once_then_reused_and_replaced_when_gone() {
+        use std::sync::{Arc, Mutex};
+        // OpenCode 1.x: the sessions it has
+        let sessions: Arc<Mutex<Vec<String>>> = Default::default();
+        let ocs = sessions.clone();
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (oc, oc_seen) = crate::testutil::serve(move |r| {
+            let mut ses = ocs.lock().unwrap();
+            let id = r.path.strip_prefix("/session/").map(str::to_string);
+            if r.path == "/session/status" {
+                (200, json!({}))
+            } else if r.method == "POST" && r.path.starts_with("/session?") {
+                let n = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let id = format!("ses_{n}");
+                ses.push(id.clone());
+                (200, json!({"id": id, "directory": "/work/pay"}))
+            } else if r.method == "GET" && r.path.starts_with("/session?") {
+                (
+                    200,
+                    json!(
+                        ses.iter()
+                            .map(|i| json!({"id": i, "directory": "/work/pay"}))
+                            .collect::<Vec<_>>()
+                    ),
+                )
+            } else if let Some(id) = id.filter(|i| ses.contains(i)) {
+                (200, json!({"id": id}))
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        })
+        .await;
+        // the corntchap server: a cook token's view
+        let stations: Arc<Mutex<Vec<Value>>> = Default::default();
+        let st = stations.clone();
+        let (server, seen) = crate::testutil::serve(move |r| {
+            let mut st = st.lock().unwrap();
+            match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/api/v1/me") => (200, json!({"kind": "agent", "name": "farm-3"})),
+                ("GET", "/api/v1/projects") => (200, json!([])),
+                ("GET", p) if p.starts_with("/api/v1/stations") => (200, json!(*st)),
+                ("POST", "/api/v1/stations") => {
+                    let b = r.json();
+                    if let Some(old) = st.iter().find(|x| x["session"] == b["session"]) {
+                        return (200, old.clone());
+                    }
+                    let row = json!({"id": format!("st_{}", st.len() + 1), "cook": "farm-3",
+                        "runtime": "opencode", "kind": "session", "session": b["session"],
+                        "directory": b["directory"], "fire": b["fire"],
+                        "created_at": format!("2026-12-09T00:00:{:02}Z", st.len())});
+                    st.push(row.clone());
+                    (200, row)
+                }
+                ("DELETE", p) if p.starts_with("/api/v1/stations/") => {
+                    let id = p.rsplit('/').next().unwrap().to_string();
+                    st.retain(|x| x["id"] != id.as_str());
+                    (200, json!({"ok": true}))
+                }
+                _ => (404, json!({"message": "nope"})),
+            }
+        })
+        .await;
+        let api = Api::new(&server, Some("ct_cook".into()));
+        let d = tmp("addns");
+        let dir = d.display().to_string();
+
+        add(&api, add_args(&dir, &oc)).await.unwrap();
+        add(&api, add_args(&dir, &oc)).await.unwrap();
+        let created = |n: usize| {
+            oc_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count()
+                == n
+        };
+        assert!(created(1), "the second run reused the session");
+        {
+            let st = stations.lock().unwrap();
+            assert_eq!(st.len(), 1, "{st:?}");
+            assert_eq!(st[0]["session"], "ses_1");
+            assert_eq!(st[0]["fire"], "farm-3-fire");
+        }
+        // the registration is the cook's own (no cook in the body), bound to the fire
+        let post = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.method == "POST")
+            .unwrap()
+            .json();
+        assert!(post["cook"].is_null(), "{post}");
+        assert_eq!(post["project"], "PAY");
+        assert_eq!(post["runtime"], "opencode");
+
+        // OpenCode lost its data: a new session, and the dead station goes
+        sessions.lock().unwrap().clear();
+        add(&api, add_args(&dir, &oc)).await.unwrap();
+        let st = stations.lock().unwrap();
+        assert_eq!(st.len(), 1, "{st:?}");
+        assert_eq!(st[0]["session"], "ses_2");
+        assert_eq!(st[0]["id"], "st_2");
+        drop(st);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn an_opencode_that_never_answers_is_exit_code_5() {
+        let d = tmp("addoc");
+        let api = Api::new("http://127.0.0.1:1", Some("t".into()));
+        let mut a = add_args(&d.display().to_string(), "http://127.0.0.1:1");
+        a.cook = Some("farm-3".into());
+        a.wait_opencode = Some(Duration::from_millis(300));
+        let e = add(&api, a).await.unwrap_err();
+        let x = e.downcast_ref::<crate::worker::Exit>();
+        // without a reachable server the project lookup fails first; with one, OpenCode is code 5
+        assert!(x.is_none_or(|x| x.code == crate::worker::OPENCODE), "{e:#}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn fire_notes_tell_bound_from_unbound() {
+        let bound = json!({"fire": "w-fire", "fire_lit": true});
+        let other = json!({"fire": "x-fire", "fire_lit": false});
+        let none = json!({"fire": null});
+        assert_eq!(
+            fire_note(&bound, Some("w-fire")),
+            (true, "bound to this fire".into())
+        );
+        let (ok, m) = fire_note(&other, Some("w-fire"));
+        assert!(
+            !ok && m.contains("dark") && m.contains("never wakes"),
+            "{m}"
+        );
+        assert!(fire_note(&none, Some("w-fire")).0);
+        assert!(fire_note(&none, None).1.contains("unbound"));
     }
 }

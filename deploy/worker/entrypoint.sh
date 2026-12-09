@@ -44,15 +44,16 @@ export OPENCODE_CONFIG=$CORNTCHAP_CONFIG_DIR/opencode.json
 
 opencode serve --hostname 127.0.0.1 --port "$OPENCODE_PORT" &
 oc=$!
-# a new OpenCode session as this worker's station, bound to its fire
-corntchap-cli station add --runtime opencode --new-session --wait-opencode --dir "$WORKER_DIR"
+stop() { kill "$oc" ${fire:+"$fire"} 2>/dev/null || true; wait 2>/dev/null || true; }
+trap 'stop; exit 143' TERM INT
+# This worker's station, as the cook in credentials.toml, bound to its fire: a new OpenCode session, or the one
+# a restart left behind (kept in /state) while OpenCode still has it. Exit code 5: OpenCode never answered.
+rc=0
+corntchap-cli station add --runtime opencode --new-session --wait-opencode 2m --dir "$WORKER_DIR" || rc=$?
+if [ "$rc" -ne 0 ]; then log "station add failed (exit $rc); stopping"; stop; exit "$rc"; fi
 corntchap-cli fire &
 fire=$!
-
-stop() { kill "$oc" "$fire" 2>/dev/null || true; wait 2>/dev/null || true; }
-trap 'stop; exit 143' TERM INT
 # either process exiting ends the container (the orchestrator restarts it)
-rc=0
 wait -n "$oc" "$fire" || rc=$?
 log "a process exited (status $rc); stopping"
 stop

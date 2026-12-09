@@ -30,10 +30,13 @@ import { McpDialog, TokenDialog } from "@/components/secret-dialog";
 import { ConfirmDialog, DeleteDialog, RenameDialog } from "@/components/rename-delete";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { Label } from "@/components/ui/label";
+import { VirtualCombobox } from "@/components/ui/virtual-combobox";
+import { FireChip } from "@/components/fire-chip";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { client, errorMessage } from "@/lib/api";
 import { useClaimedTasks, useInvalidateAll, useProc, useProcCall, useProjects, useV1Call } from "@/lib/data";
-import { useStationsSource, useTeamsSource, useWakeTargetsSource } from "@/lib/sources";
+import { useFiresSource, useStationsSource, useTeamsSource, useWakeTargetsSource } from "@/lib/sources";
 import { principalState, useCookByName, useTeamByName } from "@/lib/people";
 import { useStoreValue } from "@/lib/use-store-value";
 import { fmtAgo, plural, useNow } from "@/lib/format";
@@ -254,7 +257,7 @@ const WAKE_KIND: Record<string, { title: string; icon: typeof Flame }> = {
 
 /** Where a wake target goes: the server names it (a webhook's URL, a repository and issue; secrets are never shown). */
 function wakeDetail(w: WakeTargetView): string {
-  if (w.type === "relay") return "wakes the sessions on its machine";
+  if (w.type === "relay") return w.fire ? `wakes the sessions served by ${w.fire}` : "wakes the sessions on its owner's machines";
   return w.target ?? "";
 }
 
@@ -293,7 +296,12 @@ function WakeGroup({ agent, runtime }: { agent: string; runtime: string | null }
           return (
             <GroupRow
               icon={<Icon />}
-              label={<span className="flex flex-wrap items-center gap-x-2 gap-y-1">{kind.title}</span>}
+              label={
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  {kind.title}
+                  {w.type === "relay" && <FireChip fire={w.fire} />}
+                </span>
+              }
               hint={
                 <>
                   <span className="block truncate font-mono text-[11px]">{wakeDetail(w)}</span>
@@ -360,6 +368,10 @@ export function AddWake({
   const [type, setType] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const choice = type ?? (runtime === "cloud" ? "claude-routine" : "relay");
+  // the fire a relay target is bound to: none means every fire of the owner is woken (the console warns about it)
+  const fire = useStoreValue<string | null>(null);
+  const fireQuery = useStoreValue("");
+  const fires = useFiresSource(fireQuery.value, {}, { enabled: open && choice === "relay" });
   const options = [
     { id: "relay", title: "Relay", sub: "A fire on your laptop wakes its sessions", icon: Flame },
     { id: "claude-routine", title: "Claude Code on the web", sub: "A routine is started on each wake", icon: Cloud },
@@ -377,7 +389,7 @@ export function AddWake({
     setBusy(true);
     try {
       if (choice === "relay") {
-        await call("POST", `/agents/${agent}/wake-targets`, { type: choice, config: {} });
+        await call("POST", `/agents/${agent}/wake-targets`, { type: choice, config: {}, fire: fire.value });
         toast.success("Wake target added");
         onOpenChange(false);
       } else {
@@ -426,6 +438,30 @@ export function AddWake({
                 );
               })}
             </div>
+            {choice === "relay" && (
+              <div className="space-y-1.5 pt-3">
+                <Label htmlFor="wake-fire" className="label-caps">Fire</Label>
+                <VirtualCombobox<PrincipalView>
+                  id="wake-fire"
+                  label="Fire"
+                  placeholder="Any fire"
+                  nullOption="Any fire"
+                  source={fires}
+                  onQuery={fireQuery.set}
+                  itemKey={(f) => f.name}
+                  itemText={(f) => f.name}
+                  value={fire.value}
+                  onChange={fire.set}
+                />
+                <p className="text-[12px] text-muted-foreground">
+                  {fire.value ? (
+                    <>Wakes for {agent} reach only <span className="font-mono">{fire.value}</span>, and no other fire.</>
+                  ) : (
+                    <>Without a fire, every fire of {agent}&rsquo;s owner is woken for it, and the first to run a session binds that station to itself.</>
+                  )}
+                </p>
+              </div>
+            )}
             <p className="pb-2 text-[12px] text-muted-foreground">
               {choice === "relay" ? (
                 <>

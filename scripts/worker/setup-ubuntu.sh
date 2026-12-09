@@ -50,7 +50,7 @@ required (install):
   --model NAME               model id served by that endpoint
 
 options:
-  --worker-id ID             worker id inside the pool (default: this host's name)
+  --worker-id ID             worker id inside the pool: lower-case letters, digits, . _ - (default: this host's name)
   --repo URL                 git repository to clone into the workspace (https only)
   --branch NAME              branch to check out (default: the remote's default)
   --git-push-url URL         push URL when it differs from --repo
@@ -163,7 +163,7 @@ if [ -r "$ETC/worker.env" ]; then
   done < /run/corntchap-worker.prev
   rm -f /run/corntchap-worker.prev
 fi
-[ -n "$WORKER_ID" ] || WORKER_ID=$(hostname -s)
+[ -n "$WORKER_ID" ] || WORKER_ID=$(hostname -s | tr '[:upper:]' '[:lower:]')
 
 [ -n "$SERVER" ] || die "--server is required"
 [ -n "$POOL" ] || die "--pool is required"
@@ -176,8 +176,8 @@ fi
 [ -z "$GIT_CRED_FILE" ] || [ -r "$GIT_CRED_FILE" ] || die "cannot read $GIT_CRED_FILE"
 case "$SERVER" in https://*|http://127.0.0.1*|http://localhost*) ;; *) die "--server must be https:// (or a loopback http:// for tests)" ;; esac
 case "$REPO" in ''|https://*) ;; *) die "--repo must be an https:// URL" ;; esac
-[[ "$WORKER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--worker-id must be letters, digits, . _ -"
-[[ "$POOL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "--pool must be letters, digits, . _ -"
+[[ "$WORKER_ID" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || die "--worker-id must be lower-case letters, digits, . _ - (at most 40)"
+[[ "$POOL" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "--pool must be lower-case letters, digits, . _ -"
 [[ "$CLI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$ ]] || die "--cli-version must look like v0.3.0"
 [[ "$OPENCODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--opencode-version must look like 1.19.6"
 
@@ -308,10 +308,9 @@ else
   set -e
   case $rc in
     0) ;;
-    2) die "worker mint: usage error (exit 2)" ;;
+    2) die "worker mint: usage error (exit 2; see the message above)" ;;
     3) die "worker mint: the server refused the pool key / signature (exit 3); check --pool, the key and the clock" ;;
     4) die "worker mint: the pool is full (exit 4); raise max_workers or retire a worker" ;;
-    5) die "worker mint: OpenCode problem (exit 5)" ;;
     *) die "worker mint failed (exit $rc)" ;;
   esac
 fi
@@ -408,8 +407,11 @@ EnvironmentFile=$ETC/worker.env
 EnvironmentFile=$ETC/opencode.env
 Environment=HOME=$HOME_DIR
 Environment=CORNTCHAP_CONFIG_DIR=$CFG
-# a fresh OpenCode session for this boot, registered as this worker's station (bound to its fire)
-ExecStartPre=$CLI_BIN station add --runtime opencode --new-session --wait-opencode --dir $TARGET_DIR
+# This worker's station: a new OpenCode session, or the one a restart left (reused while OpenCode still
+# has it), registered for the cook in credentials.toml and bound to this fire. Waits for OpenCode to answer
+# (exit 5 when it never does; systemd retries the unit).
+TimeoutStartSec=180
+ExecStartPre=$CLI_BIN station add --runtime opencode --new-session --wait-opencode 2m --dir $TARGET_DIR
 ExecStart=$CLI_BIN fire
 Restart=always
 RestartSec=5

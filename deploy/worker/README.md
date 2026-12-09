@@ -25,7 +25,10 @@ buildah build -f deploy/worker/Containerfile --ignorefile deploy/worker/Containe
 (`all` default: mint then run; `mint`: mint and exit; `run`: no pool key, from minted state), `WORKER_RUNTIME`
 (`opencode`), `WORKER_REPO` (https), `WORKER_BRANCH`, `WORKER_GIT_PUSH_URL`, `WORKER_GIT_CREDENTIALS_FILE`
 (credential-store lines), `WORKER_LLM_BASE_URL`, `WORKER_LLM_API_KEY_FILE`, `WORKER_MODEL`.
-Per worker the state lives in `/state/workers/<id>` and the checkout in `/workspace/<id>/<repo>`.
+Per worker the state lives in `/state/workers/<id>` and the checkout in `/workspace/<id>/<repo>`. Worker ids are
+lower-case letters, digits, `.`, `_` and `-` (the hostname is lower-cased). The entrypoint runs `worker mint`, then
+`opencode serve`, `station add --runtime opencode --new-session --wait-opencode 2m` (a restart reuses the session
+that `/state` still has) and `corntchap-cli fire`; a failing step ends the container with its exit code (5: OpenCode).
 
 ## Compose
 
@@ -51,4 +54,5 @@ Scaling down leaves dark cooks; remove them with `corntchap-cli worker retire`.
 
 `IMAGE=... BIN_DIR=target/debug deploy/worker/smoke.sh` needs Postgres with pgvector (`TEST_DATABASE_ADMIN_URL`), a
 built `corntchap` and `corntchap-cli`, and podman (or `RUNTIME=docker`). It checks that the container's fire lights up,
-its station is bound to that fire, and a wake reaches it and not a decoy fire.
+its station is bound to that fire, and a wake for the worker's cook reaches it and not a decoy fire (a second fire
+with a target for the same cook).

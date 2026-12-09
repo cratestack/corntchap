@@ -23,7 +23,7 @@ resolve_identity() {
       if [ -n "${WORKER_SLOTS:-}" ]; then from=slots; else from=hostname; fi
     fi
     case "$from" in
-      hostname) WORKER_ID=$(hostname -s) ;;
+      hostname) WORKER_ID=$(hostname -s | tr '[:upper:]' '[:lower:]') ;;
       hostname-ordinal)
         WORKER_ID=${HOSTNAME:-$(hostname)}; WORKER_ID=${WORKER_ID##*-}
         [[ "$WORKER_ID" =~ ^[0-9]+$ ]] || die "WORKER_ID_FROM=hostname-ordinal but hostname '${HOSTNAME:-$(hostname)}' does not end in -<number>" 2 ;;
@@ -41,7 +41,7 @@ resolve_identity() {
       *) die "unknown WORKER_ID_FROM=$from (hostname | hostname-ordinal | slots)" 2 ;;
     esac
   fi
-  [[ "$WORKER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "invalid worker id '$WORKER_ID'" 2
+  [[ "$WORKER_ID" =~ ^[a-z0-9][a-z0-9._-]{0,39}$ ]] || die "invalid worker id '$WORKER_ID': lower-case letters, digits, . _ - (at most 40)" 2
   export WORKER_ID
   WORKER_HOME=/state/workers/$WORKER_ID
   CORNTCHAP_CONFIG_DIR=$WORKER_HOME/config
@@ -89,7 +89,7 @@ stage_runtime_secrets() {
 }
 
 # mint_worker (root, needs the pool key): mints this worker's cook, fire and tokens into the config dir.
-# Exit codes of `worker mint`: 0 ok, 2 usage, 3 auth, 4 pool full, 5 OpenCode.
+# Exit codes of `worker mint`: 0 ok, 2 usage, 3 auth, 4 pool full (5, OpenCode, is `station add`'s).
 mint_worker() {
   : "${CORNTCHAP_SERVER:?CORNTCHAP_SERVER is required}"
   : "${CORNTCHAP_POOL:?CORNTCHAP_POOL is required}"

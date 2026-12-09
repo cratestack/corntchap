@@ -23,6 +23,9 @@ const makeStations = (count: number, kind: "session" | "cloud-run"): StationView
     session_url: kind === "cloud-run" ? `https://app.devin.ai/sessions/${i + 1}` : null,
     ended_at: kind === "cloud-run" && i % 2 === 1 ? new Date(NOW - i * 60_000).toISOString() : null,
     target_type: kind === "cloud-run" ? "devin" : null,
+    // sessions: bound to a lit fire, bound to a dark one, or not bound (the console warns "any fire")
+    fire: kind === "session" && i % 3 !== 2 ? (i % 3 === 0 ? "laptop-fire" : "build-3-fire") : null,
+    fire_lit: kind === "session" && i % 3 === 0,
     created_at: new Date(NOW - i * 3_600_000).toISOString(),
     last_woken_at: i % 2 === 0 ? new Date(NOW - i * 120_000).toISOString() : null,
     holding: i % 4 === 0 ? [`PAY-${i + 1}`] : [],
@@ -31,6 +34,7 @@ const makeStations = (count: number, kind: "session" | "cloud-run"): StationView
 
 const sessions = makeStations(10_000, "session");
 const runs = makeStations(10_000, "cloud-run");
+const onLaptop = sessions.filter((s) => s.fire === "laptop-fire");
 const match = (s: StationView, q: string) => `${s.label} ${s.directory ?? ""}`.toLowerCase().includes(q.trim().toLowerCase());
 
 const meta = {
@@ -69,6 +73,18 @@ export const SessionsShowMore: Story = {
       </>
     );
   },
+};
+
+/** On a fire's page: the stations bound to it, with a line of its own for the empty case. */
+export const OnAFire: Story = {
+  render: function Render() {
+    const { source } = usePagedSource(onLaptop, { match, pageSize: 5 });
+    return <StationList source={source} more="button" />;
+  },
+};
+
+export const OnAFireEmpty: Story = {
+  render: () => <StationList source={staticSource<StationView>([])} empty="No station is bound to this fire yet. Run corntchap-cli station bind <station> on its machine." />,
 };
 
 export const SessionsPhone: Story = { ...Sessions, globals: { viewport: { value: "phone", isRotated: false } } };

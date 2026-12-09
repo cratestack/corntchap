@@ -612,6 +612,62 @@ pub async fn session_exists(ep: &Endpoint, id: &str) -> Option<bool> {
     }
 }
 
+/// Create an empty session in `dir`. 1.x: `POST /session?directory=DIR` with `{title?}` (answers the
+/// session); v2: `POST /api/session` with `{location: {directory}}` (answers `{data: session}`), as
+/// OpenCode 1.19.6's OpenAPI (`@opencode-ai/sdk`) declares them.
+pub async fn create_session(ep: &Endpoint, dir: &str, title: Option<&str>) -> Result<SessionInfo> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .no_proxy()
+        .build()
+        .unwrap_or_default();
+    let r = match ep.api {
+        ApiVersion::V1 => {
+            let mut body = json!({});
+            if let Some(t) = title {
+                body["title"] = json!(t);
+            }
+            with_auth(http.post(format!("{}/session", ep.base)), &ep.auth)
+                .query(&[("directory", dir)])
+                .json(&body)
+                .send()
+                .await?
+        }
+        ApiVersion::V2 => {
+            with_auth(http.post(format!("{}/api/session", ep.base)), &ep.auth)
+                .json(&json!({"location": {"directory": dir}}))
+                .send()
+                .await?
+        }
+    };
+    let st = r.status();
+    let text = r.text().await.unwrap_or_default();
+    if !st.is_success() {
+        bail!(
+            "OpenCode at {} refused to create a session in {dir} (HTTP {st}): {}",
+            ep.base,
+            text.chars().take(300).collect::<String>()
+        );
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| {
+        anyhow!(
+            "OpenCode at {} answered something that is not JSON",
+            ep.base
+        )
+    })?;
+    let session = if v["data"].is_object() {
+        &v["data"]
+    } else {
+        &v
+    };
+    let mut info = parse_session(session)
+        .ok_or_else(|| anyhow!("OpenCode created a session but sent no id: {text}"))?;
+    if info.directory.is_none() {
+        info.directory = Some(dir.to_string());
+    }
+    Ok(info)
+}
+
 async fn endpoint_with_sessions(
     base: String,
     auth: Option<(String, String)>,
@@ -1142,5 +1198,90 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- creating sessions (OpenCode 1.19.6's POST /session and POST /api/session) ----
+
+    fn endpoint(base: &str, api: ApiVersion) -> Endpoint {
+        Endpoint {
+            base: base.to_string(),
+            auth: Some(("opencode".into(), "s3cret".into())),
+            source: "test".into(),
+            api,
+            sessions: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_creates_a_session_in_the_directory() {
+        let (base, seen) = crate::testutil::serve(|r| {
+            if r.path.starts_with("/session?") && r.method == "POST" {
+                (
+                    200,
+                    json!({"id": "ses_v1", "projectID": "p", "directory": "/work/pay",
+                           "title": "t", "version": "1", "time": {"created": 1, "updated": 2}}),
+                )
+            } else {
+                (404, json!({"error": "nope"}))
+            }
+        })
+        .await;
+        let info = create_session(
+            &endpoint(&base, ApiVersion::V1),
+            "/work/pay",
+            Some("farm-3"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.id, "ses_v1");
+        assert_eq!(info.directory.as_deref(), Some("/work/pay"));
+        let r = seen.lock().unwrap()[0].clone();
+        assert_eq!(r.path, "/session?directory=%2Fwork%2Fpay");
+        assert_eq!(r.json(), json!({"title": "farm-3"}));
+        assert!(
+            r.head.contains("authorization: Basic b3BlbmNvZGU6czNjcmV0"),
+            "{}",
+            r.head
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_creates_a_session_with_a_location() {
+        let (base, seen) = crate::testutil::serve(|r| {
+            if r.path == "/api/session" && r.method == "POST" {
+                (
+                    200,
+                    json!({"data": {"id": "ses_v2", "projectID": "p", "cost": 0,
+                                    "location": {"directory": "/work/pay"}, "title": "",
+                                    "time": {"created": 1, "updated": 1}}}),
+                )
+            } else {
+                (404, json!({"error": "nope"}))
+            }
+        })
+        .await;
+        let info = create_session(
+            &endpoint(&base, ApiVersion::V2),
+            "/work/pay",
+            Some("ignored"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info.id, "ses_v2");
+        assert_eq!(info.directory.as_deref(), Some("/work/pay"));
+        assert_eq!(
+            seen.lock().unwrap()[0].json(),
+            json!({"location": {"directory": "/work/pay"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_says_why() {
+        let (base, _) = crate::testutil::serve(|_| (400, json!({"error": "bad directory"}))).await;
+        let e = create_session(&endpoint(&base, ApiVersion::V1), "/nope", None)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("HTTP 400"), "{e}");
+        assert!(e.to_string().contains("bad directory"), "{e}");
     }
 }

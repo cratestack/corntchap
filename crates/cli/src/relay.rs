@@ -577,7 +577,14 @@ async fn stream_once(
     if !resp.status().is_success() {
         bail!("server answered HTTP {}", resp.status());
     }
-    eprintln!("relay: connected");
+    // `GET /relay/me` names the fire this credential is (an older server has no such route)
+    match api.get("/relay/me").await {
+        Ok(me) if me["name"].is_string() => eprintln!(
+            "relay: connected as fire {}",
+            me["name"].as_str().unwrap_or_default()
+        ),
+        _ => eprintln!("relay: connected"),
+    }
     let mut parser = SseParser::default();
     let mut s = resp.bytes_stream();
     while let Some(chunk) = s.next().await {
@@ -892,6 +899,7 @@ pub async fn doctor(full: bool) -> Result<()> {
             }
         }
     }
+    let mut this_fire: Option<String> = None;
     match &creds.relay_token {
         None if full => println!(
             "--   no relay credential (only needed to wake local agents: `corntchap-cli fire enroll <name>`)"
@@ -903,10 +911,13 @@ pub async fn doctor(full: bool) -> Result<()> {
             let mut api = Api::from_creds(true)?;
             api.server = server.trim_end_matches('/').to_string();
             match api.get("/me").await {
-                Ok(me) => println!(
-                    "ok   relay credential valid ({})",
-                    me["name"].as_str().unwrap_or("?")
-                ),
+                Ok(me) => {
+                    println!(
+                        "ok   relay credential valid ({})",
+                        me["name"].as_str().unwrap_or("?")
+                    );
+                    this_fire = me["name"].as_str().map(String::from);
+                }
                 Err(e) => println!("FAIL relay credential rejected: {e}"),
             }
         }
@@ -969,7 +980,7 @@ pub async fn doctor(full: bool) -> Result<()> {
             other => println!("FAIL {}: unknown adapter {other}", t.agent),
         }
     }
-    crate::station::doctor(&server).await;
+    crate::station::doctor(&server, this_fire.as_deref()).await;
     Ok(())
 }
 

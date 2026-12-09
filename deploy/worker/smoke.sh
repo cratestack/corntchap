@@ -58,13 +58,15 @@ wait_for 30 "the server" curl -sf "$SERVER/healthz"
 "$CLI" team add acme
 "$CLI" project add acme PAY Payments
 
-step "pool"   # CONTRACT: worker keygen --out F (writes F and F.pub); worker pool add NAME --pot POT --public-key-file F.pub
+step "pool"   # worker keygen --out F writes F (0600) and F.pub; worker pool add NAME --team T --pot POT --public-key-file F.pub
 "$CLI" worker keygen --out "$WORK/pool.key"
 "$CLI" worker pool add smoke --team acme --pot PAY --public-key-file "$WORK/pool.key.pub" --max-workers 2
 printf 'smoke-llm-key\n' > "$WORK/llm.key"
 chmod 0644 "$WORK/pool.key" "$WORK/llm.key"   # bind-mounted read-only; root in the container reads them
 
 step "decoy fire (must stay silent)"
+# A second fire of the same owner with a [[target]] for the worker's cook (pool smoke, worker smoke-1 =>
+# cook smoke-smoke-1). A wake for that cook is bound to the worker's own fire, so it must never reach this one.
 DECOY_TOKEN=$(curl -sf -H "Authorization: Bearer $BOOT" -H 'content-type: application/json' -d '{"name":"decoy"}' "$SERVER/api/v1/relays" | jq -er .token)
 mkdir -p "$WORK/decoy-cfg"
 cat >"$WORK/decoy-agent.sh" <<DECOY
@@ -75,16 +77,13 @@ DECOY
 chmod +x "$WORK/decoy-agent.sh"
 cat >"$WORK/decoy-cfg/config.toml" <<TOML
 [[target]]
-agent   = "decoy-agent"
+agent   = "smoke-smoke-1"
 adapter = "exec"
 command = ["$WORK/decoy-agent.sh"]
 cwd     = "$WORK"
 timeout = "1m"
 TOML
-"$CLI" agent add decoy-agent --kind other --runtime local >/dev/null
-"$CLI" team join acme decoy-agent
-"$CLI" agent wake add decoy-agent --type relay
-CORNTCHAP_CONFIG_DIR=$WORK/decoy-cfg CORNTCHAP_RELAY_TOKEN=$DECOY_TOKEN "$CLI" relay >"$WORK/decoy.log" 2>&1 & DECOY_PID=$!
+CORNTCHAP_CONFIG_DIR=$WORK/decoy-cfg CORNTCHAP_RELAY_TOKEN=$DECOY_TOKEN "$CLI" fire >"$WORK/decoy.log" 2>&1 & DECOY_PID=$!
 
 step "worker container"
 "$RUNTIME" run -d --name "$NAME" --network host \
@@ -106,7 +105,7 @@ stations | jq -e --arg f "$FIRE" 'map(select(.fire == $f and .fire_lit == true))
 
 step "a wake reaches only the worker's fire"
 "$CLI" task add PAY "Smoke task" --item "step one"
-wait_for 60 "the worker to receive the wake" bash -c "'$RUNTIME' logs '$NAME' 2>&1 | grep -qiE 'wake|woke|prompt'"
+wait_for 60 "the worker to receive the wake" bash -c "'$RUNTIME' logs '$NAME' 2>&1 | grep -qE 'relay: (opencode at|smoke-smoke-1)'"
 sleep 3
 [ ! -e "$WORK/decoy-ran" ] || fail "the decoy fire was woken"
 

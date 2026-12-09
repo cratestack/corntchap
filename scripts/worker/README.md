@@ -33,8 +33,10 @@ read back from `/etc/corntchap-worker/worker.env`.
 | `/var/lib/corntchap-worker/workspace` | | the clone (`<repo name>/`) |
 | `/usr/local/bin/{corntchap-cli,opencode}` | | CLI via the release `install.sh` (default `v0.3.0`); OpenCode from the npm platform tarball, sha512 checked against the registry (no Node) |
 
-Services: `corntchap-opencode` and `corntchap-relay` (its `ExecStartPre` registers a new OpenCode session as the
-worker's station: `station add --runtime opencode --new-session --wait-opencode`).
+Services: `corntchap-opencode` and `corntchap-relay` (its `ExecStartPre` registers the worker's station:
+`station add --runtime opencode --new-session --wait-opencode 2m`). On every restart that reuses the station's OpenCode
+session while OpenCode still has it, and creates a new one only when it does not. The station is the cook's own
+(`credentials.toml` holds the cook token) and bound to the worker's fire, so its wakes reach only this worker.
 
 ```sh
 journalctl -u corntchap-opencode -u corntchap-relay -f
@@ -51,9 +53,12 @@ sudo ./setup-ubuntu.sh --uninstall --retire --purge      # and delete the user, 
 
 Scaling down without `--retire` leaves a dark cook; `corntchap-cli worker retire` removes it later.
 
-## CLI contract used
+## CLI used
 
 `worker mint --pool --key --worker --dir --opencode-url --opencode-password-env --model --llm-base-url-env
---llm-key-file --force` (exit 0 ok, 2 usage, 3 auth, 4 pool full, 5 OpenCode), `worker opencode-config` (same
-`--dir/--opencode-url/--opencode-password-env/--model/--llm-*` flags, rewrites `opencode.json`),
-`worker retire --pool --key --worker`, `station add --runtime opencode --new-session --wait-opencode --dir`.
+--llm-key-file --force` (exit 0 ok, 2 usage, 3 auth, 4 pool full), `worker opencode-config` (same
+`--dir/--opencode-url/--opencode-password-env/--model/--llm-*` flags; rewrites `opencode.json` and `config.toml`,
+keeps the tokens), `worker retire --pool --key --worker`,
+`station add --runtime opencode --new-session --wait-opencode 2m --dir` (exit 5: OpenCode never answered).
+Worker ids and pool names are lower-case letters, digits, `.`, `_` and `-` (at most 40); the default id is the
+lower-cased short host name.
