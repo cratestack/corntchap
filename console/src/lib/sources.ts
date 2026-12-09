@@ -1,6 +1,8 @@
 import type { ProcArgs } from "./data";
 import { useListQuery, type ListQueryOptions } from "./list-query";
 import type { PagedProc } from "./paging";
+import { QUERY_DEBOUNCE_MS } from "./list-query";
+import { useDebounced } from "./use-debounced";
 
 /** A procedure's filters: its arguments without the paging (`page`) and the search text (`q`, typed live through the hook). */
 type F<N extends PagedProc> = Omit<ProcArgs<N>, "page" | "q">;
@@ -51,3 +53,14 @@ export const useMyWorkQuestionsSource = (f: F<"myWorkQuestionPage"> & O = {}) =>
 export const useMyWorkReviewsSource = (f: F<"myWorkReviewPage"> & O = {}) => useListQuery("myWorkReviewPage", own(f), { refreshLoaded: true, ...f });
 export const useMyWorkCommentsSource = (f: F<"myWorkCommentPage"> & O = {}) => useListQuery("myWorkCommentPage", own(f), { refreshLoaded: true, ...f });
 export const useMemoriesSource = (project: string, f: Omit<F<"memoryPage">, "project"> & O = {}) => useListQuery("memoryPage", { project, ...own(f) }, f);
+
+/** A repository's code-graph index state, a page of repositories (the pot's repos with their index). */
+export const useRepoIndexSource = (project: string, opts: O = {}) => useListQuery("repoIndexPage", { project }, opts);
+/**
+ * Symbols of one repository's code graph whose name matches `name` (exact, then prefix, then similar), paged. `name` is
+ * the search text typed live; it is sent once it has rested, and only from two characters (and with a repository).
+ */
+export const useSymbolsSource = (project: string, repo: string | null, name: string, f: Omit<F<"symbolFind">, "project" | "repo" | "name"> & O = {}) => {
+  const rested = useDebounced(name, QUERY_DEBOUNCE_MS).trim();
+  return useListQuery("symbolFind", { project, repo, name: rested, ...own(f) }, { ...f, enabled: (f.enabled ?? true) && !!repo && rested.length >= 2 });
+};

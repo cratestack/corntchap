@@ -14,6 +14,7 @@ import { useReposSource } from "@/lib/sources";
 import { useStoreValue } from "@/lib/use-store-value";
 import { Group, GroupRow, RepoChip } from "./bits";
 import { AddFromGithubDialog } from "./forge-repos";
+import { RepoIndexChip, RepoIndexSheet, useRepoIndexSheet } from "./repo-index";
 import { FilterBar } from "./filter-bar";
 import { listFooter, loadMore } from "./list-footer";
 import { VirtualCombobox } from "./ui/virtual-combobox";
@@ -55,6 +56,7 @@ function RepoRow({
   repo: r,
   canManage,
   hasOthers,
+  onIndex,
   onLink,
   onRemove,
   onUnlink,
@@ -62,6 +64,7 @@ function RepoRow({
   repo: RepoView;
   canManage: boolean;
   hasOthers: boolean;
+  onIndex: () => void;
   onLink: () => void;
   onRemove: () => void;
   onUnlink: (on: string) => void;
@@ -81,6 +84,11 @@ function RepoRow({
           <p className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground" title={r.url}>
             {r.url.replace(/^https?:\/\//, "")}
           </p>
+          {r.index && (
+            <p className="mt-1.5">
+              <RepoIndexChip index={r.index} onOpen={onIndex} />
+            </p>
+          )}
           {r.depends_on.length > 0 && (
             <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-muted-foreground">
               depends on
@@ -129,6 +137,8 @@ export function PotRepos({ project, canManage }: { project: ProjectSummary; canM
   const q = useStoreValue("");
   const source = useReposSource(project.key, q.value);
   const repos = source.items;
+  const idx = useRepoIndexSheet(project.key);
+  const indexed = repos.find((r) => r.name === idx.open)?.index ?? null;
   const none = repos.length === 0 && !source.isLoading && !source.pending && !q.value.trim();
 
   async function unlink(repo: string, on: string) {
@@ -180,12 +190,13 @@ export function PotRepos({ project, canManage }: { project: ProjectSummary; canM
             onEndReached={loadMore(source)}
             footer={listFooter(source)}
             itemClassName="border-b border-border last:border-b-0"
-            defaultItemHeight={72}
+            defaultItemHeight={96}
             renderItem={(r) => (
               <RepoRow
                 repo={r}
                 canManage={canManage}
                 hasOthers={project.repos.length > 1}
+                onIndex={() => idx.setOpen(r.name)}
                 onLink={() => setDlg({ kind: "link", repo: r })}
                 onRemove={() => setDlg({ kind: "remove", repo: r })}
                 onUnlink={(on) => void unlink(r.name, on)}
@@ -194,6 +205,13 @@ export function PotRepos({ project, canManage }: { project: ProjectSummary; canM
           />
         )}
       </Group>
+      <RepoIndexSheet
+        index={indexed}
+        canManage={canManage}
+        busy={idx.busy}
+        onReindex={() => idx.open && void idx.reindex(idx.open)}
+        onClose={() => idx.setOpen(null)}
+      />
       <AddFromGithubDialog project={project.key} open={dlg?.kind === "github"} onOpenChange={(o) => !o && setDlg(null)} />
       <AddRepoDialog project={project.key} open={dlg?.kind === "add"} onOpenChange={(o) => !o && setDlg(null)} />
       {dlg?.kind === "link" && <LinkDialog project={project} repo={dlg.repo} onOpenChange={(o) => !o && setDlg(null)} />}
