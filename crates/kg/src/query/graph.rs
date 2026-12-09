@@ -78,7 +78,7 @@ pub async fn find(
              from {SYMBOL_FROM}
             where n.repo_id = $1
               and (lower(n.name) = lower($2) or lower(n.name) like lower($3) || '%' escape '\\' or n.name % $2)
-              and ($4::text is null or n.kind = $4)
+              and (case when $4::text is null then n.kind not in ('file', 'doc') else n.kind = $4 end)
               and ($5::text is null or f.path like $5 || '%' escape '\\')) s
           where $6::int is null or (s.tier, s.name, s.id) > ($6::int, $7::text, $8::bigint)
           order by s.tier, s.name, s.id
