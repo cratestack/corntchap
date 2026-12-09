@@ -397,7 +397,7 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<claim_next::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(claim_reply(
-            service::claim_next(
+            Box::pin(service::claim_next(
                 &self.state.db,
                 &self.state.config.kg,
                 &p,
@@ -406,7 +406,7 @@ impl ProcedureRegistry for Procedures {
                 a.menu.as_deref(),
                 a.station.as_deref(),
                 a.ttlS.map(|t| t as f64),
-            )
+            ))
             .await,
         ))
     }
@@ -431,14 +431,14 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<claim_task::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(claim_reply(
-            service::claim_task(
+            Box::pin(service::claim_task(
                 &self.state.db,
                 &self.state.config.kg,
                 &p,
                 &a.id,
                 a.station.as_deref(),
                 a.ttlS.map(|t| t as f64),
-            )
+            ))
             .await,
         ))
     }

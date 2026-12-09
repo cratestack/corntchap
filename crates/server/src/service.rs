@@ -1389,7 +1389,10 @@ pub async fn claim_next(
     );
     tx.commit().await?;
     // by meaning too, when an embedding endpoint is configured (after the claim: no network inside it)
-    let memories = crate::pantry::add_vector_lane(db, kg, pr.id, &query, memories).await;
+    let memories = Box::pin(crate::pantry::add_vector_lane(
+        db, kg, pr.id, &query, memories,
+    ))
+    .await;
     let mut v = with_news(lease_view(t, epoch, exp, clock), news);
     with_memories(&mut v, memories);
     with_lapse(&mut v, lapse);
@@ -1723,7 +1726,14 @@ pub async fn claim_task(
         out["body"].as_str().unwrap_or(""),
     );
     tx.commit().await?;
-    let memories = crate::pantry::add_vector_lane(db, kg, t.project_id, &query, memories).await;
+    let memories = Box::pin(crate::pantry::add_vector_lane(
+        db,
+        kg,
+        t.project_id,
+        &query,
+        memories,
+    ))
+    .await;
     let mut v = with_news(lease_view(out, epoch, exp, clock), news);
     if let Some(w) = warning {
         v["warning"] = json!(w);

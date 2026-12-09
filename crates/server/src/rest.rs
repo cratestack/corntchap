@@ -343,7 +343,7 @@ async fn claim_next(
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let menu = s(&b, "menu");
     let station = s(&b, "station");
-    ok(service::claim_next(
+    ok(Box::pin(service::claim_next(
         &st.db,
         &st.config.kg,
         &p.worker()?,
@@ -352,7 +352,7 @@ async fn claim_next(
         menu.as_deref(),
         station.as_deref(),
         b["ttl_s"].as_f64(),
-    )
+    ))
     .await?)
 }
 async fn digest(
@@ -974,14 +974,14 @@ async fn task_claim(
 ) -> J {
     let b = body.map(|Json(b)| b).unwrap_or_default();
     let station = s(&b, "station");
-    ok(service::claim_task(
+    ok(Box::pin(service::claim_task(
         &st.db,
         &st.config.kg,
         &p.worker()?,
         &id,
         station.as_deref(),
         b["ttl_s"].as_f64(),
-    )
+    ))
     .await?)
 }
 async fn task_heartbeat(
