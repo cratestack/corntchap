@@ -1302,9 +1302,10 @@ mod tests {
         assert_eq!(m["type"], "remote");
         assert_eq!(m["url"], "https://corn.example.com/mcp/PAY");
         assert_eq!(m["oauth"], false);
+        // the path as this OS writes it (a backslash before cook.token on Windows)
         assert_eq!(
             m["headers"]["Authorization"],
-            "Bearer {file:/var/lib/w/config/cook.token}"
+            format!("Bearer {{file:{}}}", d.join("cook.token").display())
         );
         let p = &v["provider"]["llm"];
         assert_eq!(p["options"]["baseURL"], "{env:WORKER_LLM_BASE_URL}");
