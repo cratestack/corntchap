@@ -298,12 +298,19 @@ async fn vector_lane_exact_scan_and_hnsw() {
     let s = fixture("s1", "mock");
     let repo = new_repo(&db, "github.com/acme/api").await;
     let job = new_job(&db, repo).await;
-    // alpha, beta, gamma, then the README section: one axis each
-    let pend: Vec<(Sha, Vec<f32>)> = [0usize, 1, 2]
+    // alpha, beta, gamma, then the README section: one axis each, found by what the chunk holds (the
+    // snapshot's chunk order is not part of the contract)
+    let axis = |c: &kg::model::ChunkRow| match c.symbol.as_deref() {
+        Some(n) if n.ends_with("alpha") => 0,
+        Some(n) if n.ends_with("beta") => 1,
+        Some(n) if n.ends_with("gamma") => 2,
+        _ => 3,
+    };
+    assert_eq!(s.chunks.len(), 4, "{:?}", s.chunks);
+    let pend: Vec<(Sha, Vec<f32>)> = s
+        .chunks
         .iter()
-        .enumerate()
-        .map(|(i, a)| (s.chunks[i].embed_sha, unit(*a)))
-        .chain([(s.chunks[3].embed_sha, unit(3))])
+        .map(|c| (c.embed_sha, unit(axis(c))))
         .collect();
     store::save_pending(&db, job, m.id, &pend).await.unwrap();
     let ch = store::changed_files(&db, repo, &s.files).await.unwrap();
