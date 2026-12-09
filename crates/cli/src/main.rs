@@ -11,10 +11,13 @@ mod relay;
 mod review;
 mod setup;
 mod station;
+#[cfg(test)]
+mod testutil;
 mod tui;
 mod ui;
 mod view;
 mod whatnow;
+mod worker;
 
 use anyhow::{Result, anyhow, bail};
 use api::{Api, Credentials, device_login};
@@ -145,6 +148,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<RelayCmd>,
     },
+    /// Workers: unattended cooks with their own fire (a container, a systemd unit), minted from a pool key. `worker keygen`, `worker pool add`, `worker mint`.
+    #[command(subcommand)]
+    Worker(worker::WorkerCmd),
     /// Print shell completions: `corntchap-cli completions zsh > "${fpath[1]}/_corntchap-cli"` (Homebrew installs them for you).
     Completions {
         /// bash, zsh, fish, powershell or elvish
@@ -568,6 +574,9 @@ enum AgentCmd {
         /// Team to add the agent to.
         #[arg(long)]
         team: Option<String>,
+        /// Bind the relay wake target to this fire (one of yours, `fire ls`): wakes for this cook then reach only that fire. Local agents only.
+        #[arg(long)]
+        fire: Option<String>,
     },
     /// Register an agent through the device flow (approve in the browser); prints its token once.
     Enroll {
@@ -645,6 +654,9 @@ enum WakeCmd {
         projects: Vec<String>,
         #[arg(long = "label")]
         labels: Vec<String>,
+        /// relay: bind the target to this fire (one of yours): wakes then reach only that fire; without it, the fires of the cook's bound relay targets, else every non-dedicated fire of yours.
+        #[arg(long)]
+        fire: Option<String>,
         /// claude-routine: the routine's API trigger URL (…/routines/trig_…/fire); webhook: URL to POST; coder: the deployment URL; devin: the API URL (default https://api.devin.ai, super-admins only)
         #[arg(long)]
         url: Option<String>,
@@ -778,7 +790,24 @@ fn show(v: &Value, json: bool, human: impl FnOnce(&Value) -> String) {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match real_main().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // `worker` and `station add` end with the exit code that says what went wrong
+        Err(e) => match e.downcast_ref::<worker::Exit>() {
+            Some(x) => {
+                eprintln!("error: {}", x.msg);
+                std::process::ExitCode::from(x.code)
+            }
+            None => {
+                eprintln!("Error: {e:?}");
+                std::process::ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+async fn real_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -791,6 +820,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Hook(h) => hook::run(h).await,
+        Cmd::Worker(w) => worker::run(w).await,
         Cmd::Checkpoints {
             session,
             limit,
@@ -1211,6 +1241,7 @@ async fn run(cmd: Cmd, api: Api) -> Result<()> {
         | Cmd::Logout { .. }
         | Cmd::Doctor
         | Cmd::Hook(_)
+        | Cmd::Worker(_)
         | Cmd::Checkpoints { .. }
         | Cmd::Relay { .. }
         | Cmd::Completions { .. } => unreachable!(),
@@ -1224,7 +1255,11 @@ async fn agent_setup(
     kind: &str,
     runtime: &str,
     team: Option<&str>,
+    fire: Option<&str>,
 ) -> Result<()> {
+    if fire.is_some() && runtime != "local" {
+        bail!("--fire binds a relay wake target: only local cooks have one");
+    }
     // Check the team first: a typo must not leave a half-made cook behind (or lose its token).
     if let Some(t) = team {
         let teams = api.get("/teams").await?;
@@ -1309,11 +1344,15 @@ async fn agent_setup(
         match api
             .post(
                 &format!("/agents/{n}/wake-targets"),
-                json!({"type": "relay", "projects": [], "labels": [], "config": {}}),
+                json!({"type": "relay", "projects": [], "labels": [], "config": {}, "fire": fire}),
             )
             .await
         {
-            Ok(_) => ok_line(format!("relay wake target added for {n}")),
+            Ok(_) => ok_line(format!(
+                "relay wake target added for {n}{}",
+                fire.map(|f| format!(", bound to fire {f}"))
+                    .unwrap_or_default()
+            )),
             Err(e) => warn_line(format!("could not add the relay wake target: {e:#}")),
         }
     }
@@ -1388,7 +1427,18 @@ async fn agent(a: AgentCmd, api: &Api) -> Result<()> {
             kind,
             runtime,
             team,
-        } => agent_setup(api, &name, &kind, &runtime, team.as_deref()).await?,
+            fire,
+        } => {
+            agent_setup(
+                api,
+                &name,
+                &kind,
+                &runtime,
+                team.as_deref(),
+                fire.as_deref(),
+            )
+            .await?
+        }
         AgentCmd::Enroll { .. } => unreachable!(),
         AgentCmd::Ls { json } => show(&api.get("/agents").await?, json, ui::agents_table),
         AgentCmd::Repos { name, pot, repos } => {
@@ -1506,6 +1556,7 @@ async fn agent(a: AgentCmd, api: &Api) -> Result<()> {
                 typ,
                 projects,
                 labels,
+                fire,
                 url,
                 token,
                 secret,
@@ -1518,6 +1569,9 @@ async fn agent(a: AgentCmd, api: &Api) -> Result<()> {
                 preset,
                 coder_owner,
             } => {
+                if fire.is_some() && typ != "relay" {
+                    bail!("--fire binds a relay target: use --type relay");
+                }
                 let mut config = json!({});
                 match typ.as_str() {
                     "webhook" => config = json!({"url": url, "token": token, "secret": secret}),
@@ -1549,7 +1603,7 @@ async fn agent(a: AgentCmd, api: &Api) -> Result<()> {
                     }
                     _ => {}
                 }
-                let r = api.post(&format!("/agents/{agent}/wake-targets"), json!({"type": typ, "projects": projects, "labels": labels, "config": config})).await?;
+                let r = api.post(&format!("/agents/{agent}/wake-targets"), json!({"type": typ, "projects": projects, "labels": labels, "config": config, "fire": fire})).await?;
                 ok_line(format!(
                     "{typ} wake target added for {agent}{}",
                     r["id"]

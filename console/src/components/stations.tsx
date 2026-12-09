@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
 import { IdChip, LabelChip, RepoChip } from "./bits";
+import { FireChip } from "./fire-chip";
 import { StationLink } from "./station-link";
 import { listFooter, loadMore, type MoreMode } from "./list-footer";
 
@@ -136,6 +137,7 @@ export function StationList({
   cook,
   kind,
   more = "scroll",
+  empty,
 }: {
   /** The cook's stations as a paged read (`useStationsSource`). */
   source: ListSource<StationView>;
@@ -143,6 +145,8 @@ export function StationList({
   kind?: string | null;
   /** `"scroll"` for the page's last list, `"button"` (a "Show more" button) for one with more below it. */
   more?: MoreMode;
+  /** What an empty list says (default: how to register a cook's sessions). */
+  empty?: React.ReactNode;
 }) {
   const list = source;
   const call = useProcCall();
@@ -213,12 +217,16 @@ export function StationList({
         </p>
       ) : list.items.length === 0 ? (
         <p className="text-[12.5px] text-muted-foreground">
-          No stations yet. Run <code className="font-mono text-[11.5px]">corntchap-cli station scan</code> in a repo to register this cook’s sessions.
+          {empty ?? (
+            <>
+              No stations yet. Run <code className="font-mono text-[11.5px]">corntchap-cli station scan</code> in a repo to register this cook’s sessions.
+            </>
+          )}
         </p>
       ) : (
         <>
           <p className="text-[12px] text-muted-foreground">
-            The fire wakes each station’s session directly, so work resumes where it left off. The main station <Star className="inline size-3 align-[-1px]" aria-hidden="true" /> answers messages and mentions in its pot.
+            The fire wakes each station’s session directly, so work resumes where it left off. A station bound to a fire is woken only by that one; “unbound” means the fires of its cook’s bound relay targets, else every non-dedicated fire of its owner, are woken for it. The main station <Star className="inline size-3 align-[-1px]" aria-hidden="true" /> answers messages and mentions in its pot.
           </p>
           <VirtualList<StationView>
             items={list.items}
@@ -275,6 +283,7 @@ export function StationList({
                     </span>
                     <LabelChip className="font-mono"><Link to={`/pots/${s.project}/about`} className="hover:underline focus-visible:underline">{s.project}</Link></LabelChip>
                     {s.repo && <RepoChip>{s.repo}</RepoChip>}
+                    <FireChip fire={s.fire} lit={s.fire_lit} station={s.id} />
                     {s.main && <span className="label-caps text-primary">main</span>}
                     <span className="font-mono text-[11px] text-muted-foreground" title={`Session ${s.session}`}>
                       {shortSession(s.session)}

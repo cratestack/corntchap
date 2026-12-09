@@ -1,0 +1,50 @@
+part of "../corntchap.cstack"
+
+// Workers: pools of cooks minted by a signing key (src/workers.rs).
+
+/// A worker pool: an Ed25519 public key that may mint cooks (one per worker, each with the fire that serves it) in one pot.
+type WorkerPoolView {
+  /// The name signed requests carry (`pool=`).
+  name String
+  team String
+  /// The one pot its workers' cooks work in.
+  pot String
+  owner String?
+  agent_kind String
+  /// A worker's cook is named prefix + worker id; its fire adds -fire.
+  name_prefix String
+  max_workers Int
+  max_leases Int
+  /// Workers minted so far.
+  workers Int
+  /// The public key (32 bytes, base64).
+  public_key String
+  /// A disabled pool mints nothing (403).
+  disabled Boolean
+  created_at String
+}
+
+/// A pool that was deleted.
+type WorkerPoolDeleted {
+  name String
+  /// Workers retired with it (force).
+  retired Int
+}
+
+/// One minted worker: a cook and the fire that serves it.
+type WorkerView {
+  /// The pool, absent for a worker a person minted directly.
+  pool String?
+  /// The worker id (a person-minted worker: the cook's name).
+  worker String
+  cook String?
+  fire String?
+  /// Its fire is lit (seen in the last five minutes, not put out).
+  fire_lit Boolean
+  last_seen_at String?
+  team String?
+  pot String?
+  owner String?
+  created_at String
+  minted_at String
+}

@@ -5,10 +5,11 @@ import { PageShell } from "@/components/page";
 import { Avatar, EmptyState, Group, GroupRow, RowSkeleton, StatePill } from "@/components/bits";
 import { CopyLine } from "@/components/secret-dialog";
 import { SourceList } from "@/components/source-list";
+import { StationList } from "@/components/stations";
 import { Button } from "@/components/ui/button";
 import { FireBadge, FireManage, fireState } from "@/pages/admin";
 import { errorMessage } from "@/lib/api";
-import { useCooksSource } from "@/lib/sources";
+import { useCooksSource, useStationsSource } from "@/lib/sources";
 import { principalState, useFireByName } from "@/lib/people";
 import { fmtAgo, useNow } from "@/lib/format";
 import { useLive } from "@/lib/live";
@@ -24,6 +25,8 @@ export function FireDetailsPage() {
   // the cooks it wakes: its owner's cooks with a relay wake target, one paged read
   const wakeSource = useCooksSource({ wokenBy: name, enabled: !!fire });
   const wakes = wakeSource.items;
+  // the sessions bound to it: their wakes reach no other fire
+  const stations = useStationsSource({ fire: name, kind: "session", enabled: !!fire });
 
   // `run.started` / `run.finished` are what the relay reports for each agent it starts
   const runs = useMemo(() => {
@@ -89,6 +92,20 @@ export function FireDetailsPage() {
             <Group title="Enroll on a machine" hint="Run it where the cooks live, then approve the device in the browser.">
               <div className="p-3">
                 <CopyLine text={`corntchap-cli fire enroll ${fire.name}`} />
+              </div>
+            </Group>
+
+            <Group title="Stations on this fire" hint="Sessions bound to it: a wake for one reaches this fire and no other. An unbound station is woken through the fires of its cook's bound relay targets, else every non-dedicated fire of its owner.">
+              <div className="p-3">
+                <StationList
+                  source={stations}
+                  more="button"
+                  empty={
+                    <>
+                      No station is bound to this fire. On its machine, <span className="font-mono">corntchap-cli station add</span> binds a new session to it (<span className="font-mono">station bind &lt;id&gt;</span> binds an existing one).
+                    </>
+                  }
+                />
               </div>
             </Group>
 

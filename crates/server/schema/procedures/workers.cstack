@@ -1,0 +1,37 @@
+part of "../corntchap.cstack"
+
+// Workers (src/workers.rs): pools of cooks that a deployment mints with a signing key. Minting itself is
+// REST only (POST /api/v1/workers/mint, signed): a worker has no token before it mints.
+
+/// Register a worker pool: its key may mint one cook and one fire per worker, in this pot only.
+/// @param name The pool's name (lower case; what signed requests carry).
+/// @param team The team the cooks join.
+/// @param pot The pot (key) the pool serves; it must be in the team.
+/// @param public_key The pool's Ed25519 public key: 32 bytes in base64 or hex, or its SPKI PEM (`corntchap-cli worker keygen` makes the pair).
+/// @param agent_kind opencode (default), claude-code, codex, copilot, antigravity or other.
+/// @param name_prefix A worker's cook is named prefix + worker id (default: the pool name and a dash).
+/// @param max_workers Most workers the pool may mint (default 10).
+/// @param max_leases Leases each worker's cook may hold at once (default 1).
+mutation procedure workerPoolCreate(name: String, team: String, pot: String, public_key: String, agent_kind: String?, name_prefix: String?, max_workers: Int?, max_leases: Int?): WorkerPoolView
+  @allow(auth() != null)
+  @mcp(tool: "create_worker_pool", description: "Register a worker pool: an Ed25519 public key (the private key stays with the deployment) that may mint one cook and one fire per worker, all in one pot of a team you can see. A worker signs POST /api/v1/workers/mint with the key (the CLI's `worker mint`); minting again rotates the worker's tokens. Only a person (or a cook granted manage) can.")
+
+/// A page of the worker pools you manage, by name.
+/// @param page limit (default 25, at most 200) and cursor.
+procedure workerPoolPage(page: CursorPageInput?): CursorPage<WorkerPoolView>
+  @allow(auth() != null)
+  @mcp(tool: "list_worker_pools", description: "The worker pools you manage (super-admins: all), a page at a time (items, nextCursor): their pot, limits and how many workers each has minted.")
+
+/// Delete a worker pool.
+/// @param name The pool's name.
+/// @param force true to retire its workers (delete their cooks and fires) first; without it a pool with workers is refused.
+mutation procedure workerPoolDelete(name: String, force: Boolean?): WorkerPoolDeleted
+  @allow(auth() != null)
+  @mcp(tool: "delete_worker_pool", description: "Delete a worker pool you manage. A pool that still has workers is refused unless force=true, which retires them first (their cooks and fires are deleted, leases released).")
+
+/// A page of the workers you manage, by pool and worker.
+/// @param pool Only this pool's workers.
+/// @param page limit (default 25, at most 200) and cursor.
+procedure workerPage(pool: String?, page: CursorPageInput?): CursorPage<WorkerView>
+  @allow(auth() != null)
+  @mcp(tool: "list_workers", description: "The workers minted from the pools you manage (and the ones you minted yourself), a page at a time (items, nextCursor): their cook, fire and whether the fire is lit. Narrow with pool.")

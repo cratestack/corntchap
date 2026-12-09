@@ -245,6 +245,53 @@ A cook that is woken but claims nothing (a refused tool, a broken session) is no
 
 The relay remembers the last event id it saw (`relay-state.json` next to `credentials.toml`) and sends it as `Last-Event-ID` on restart, so wakes sent while it was down are replayed.
 
+#### One station, one fire
+
+A station (or a cook's relay wake target) may be **bound to a fire**: its wakes then go to that fire only, not to every fire of the owner. A wake says where it goes in its `fires` (the ids of the fires; `GET /api/v1/relay/me` tells a fire its own id), and the SSE stream (`/relay/stream`, `Last-Event-ID` replay included) delivers a wake only to the fires it lists. The route is:
+1. the station's fire (when the wake names a station);
+2. else the fires of all the cook's relay targets, when every one of them has a fire;
+3. else every **non-dedicated** fire of the owner (nothing is bound: the behaviour before fires could be bound). A worker's own fire is *dedicated* and gets only wakes that list it: no broadcast, no replay of one.
+
+Bind with `register_station` (`fire`), `set_station_fire` (`POST /api/v1/stations/{id}/fire`, `{"fire": "name"}`; no fire unbinds) or `add_wake_target` (`fire`, relay targets only). The fire must be a fire of the cook's owner that is not disabled. An unbound station binds itself to a fire after that fire's first successful run of it (`POST /relay/runs` with `station`, `event: finished`, `exit_code: 0`), but only when the cook has a relay target bound to that fire, or a recent wake that named the station was routed to it (listing it, or broadcast to a fire that is not dedicated); the first such fire wins and a bound station is never moved. `register_station` with `fire: "-"` (`station add --no-fire`) unbinds a bound station. A worker's cook may bind its sessions to its own fire only. When several stations are idle the dispatcher wakes first one whose fire is lit, then an unbound one, then one whose fire is dark. `list_stations` shows each station's `fire` and `fire_lit` (and filters with `fire`), `list_wake_targets` the target's `fire`, `list_cooks` with `wokenBy` the cooks a fire serves. Deleting a fire unbinds what it served.
+
+#### Workers: a pool of cooks minted by a key
+
+A **worker pool** is an Ed25519 public key that may mint one cook and one fire per worker, all in one pot (`create_worker_pool`, `list_worker_pools`, `delete_worker_pool`, `list_workers`; REST `GET|POST /api/v1/worker-pools`, `DELETE /api/v1/worker-pools/{name}[?force=true]`, `GET /api/v1/workers[?pool=]`). The private key stays with the deployment. A worker calls `POST /api/v1/workers/mint` (body `{"worker": "3"}`) signed with it:
+
+```
+Authorization: CT-Ed25519 pool=<name>,ts=<unix seconds>,nonce=<8-64 of A-Za-z0-9-_.~>,sig=<base64url of the 64-byte signature>
+signed string: "corntchap-worker-v1\n{METHOD}\n{host}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}"
+  host = the host (with the port if not the default) of the server URL: PUBLIC_URL on the server, CORNTCHAP_SERVER on the worker
+  path = relative to the API root, e.g. /workers/mint (no /api/v1 and no proxy prefix)
+```
+
+The timestamp may differ from the server's clock by 300 s and a nonce works once; any failure is a bare 401. Minting makes, in one transaction, the cook `<name_prefix><worker>` (in the pool's team) and the fire `<cook>-fire`, the cook's own relay target (marked as the worker's; a target the owner added by hand is left alone) bound to the fire and to the pot, and fresh tokens for both. The worker's fire is **dedicated**: its token is readable by the worker's agent, so it carries only wakes that list it, and may report runs and adopt sessions only for the worker's own cook. A pool-signed mint also needs the pool's owner to be an enabled user who is still in the pool's team (403 otherwise): it answers `cook`, `cook_token` (unscoped; for the relay), `mcp_token` (bound to the pot's MCP URL; for the agent), `fire`, `fire_token`, `team`, `pot`. Minting again returns the same cook and fire with **rotated** tokens (the old ones stop working, which shuts out a duplicate instance of the worker). A disabled pool answers 403, a full one (`max_workers`) 409. `POST /api/v1/workers/retire` (`{"worker": "3"}`, signed) deletes the worker's cook and fire. A person may do the same with their own token: `{"pool": "farm", "worker": "3"}` for a pool they own, or `{"team", "pot", "name"}` for a worker with no pool.
+
+**End to end** (the worker's side is the CLI's `worker` commands; design: `docs/plans/workers.md`):
+
+```sh
+# 1. once, wherever you administer corntchap: a keypair, and a pool for it (one pot per pool)
+corntchap-cli worker keygen --out pool.key              # PKCS#8 PEM (0600) + pool.key.pub; the private key never leaves your deployment
+corntchap-cli worker pool add build --team acme --pot PAY --public-key-file pool.key.pub --max-workers 10
+corntchap-cli worker pool ls; corntchap-cli worker ls   # what exists, and which worker fires are lit
+
+# 2a. an Ubuntu 24.04+ host: OpenCode + the relay as two hardened systemd services (re-run it to change anything)
+sudo scripts/worker/setup-ubuntu.sh --server https://corn.example.com --pool build --pool-key-file ./pool.key \
+  --llm-base-url https://llm.example.com/v1 --llm-key-file ./llm.key --model qwen3-coder \
+  --repo https://github.com/acme/app.git --git-credentials-file ./git-credentials
+
+# 2b. containers: deploy/worker (compose: each replica takes a numbered slot; Helm: a StatefulSet, the id is the pod ordinal)
+cd deploy/worker && CORNTCHAP_SERVER=https://corn.example.com CORNTCHAP_POOL=build WORKER_LLM_BASE_URL=... WORKER_MODEL=... WORKER_REPLICAS=3 docker compose up -d
+
+# 3. later
+corntchap-cli worker retire --pool build --key pool.key --worker 3   # deletes the cook and the fire (scaling down alone leaves a dark cook)
+corntchap-cli worker pool rm build --force                           # retires every worker, then the pool
+```
+
+What `worker mint` does (the scripts and the image call it; you can too): it signs the mint request with the pool key, then writes into `--dir` (default: the CLI's config directory, `CORNTCHAP_CONFIG_DIR`), all 0600 and each through a temp file and a rename: `credentials.toml` (server, the **cook's** token as `token` and the **fire's** as `relay_token`), `cook.token`, `config.toml` (one `[[target]]` for the cook: its OpenCode `url` and `password_env`), `worker.json` (what was minted, no secrets) and `opencode.json` (the pot's MCP server `<server>/mcp/<POT>` reading the bearer token from `cook.token` with `{file:...}`, and an OpenAI-compatible provider whose `baseURL` and `apiKey` come from `--llm-base-url-env` / `--llm-key-file`: no secret is copied into it). Run it again in a minted directory and nothing changes (exit 0); `--force` mints again and rotates the tokens. `worker opencode-config` rewrites only `opencode.json` and `config.toml` (a new model or endpoint) and keeps the tokens. Without a pool key, mint as yourself: `--pool build --worker 3` for a pool you own, or `--team acme --pot PAY --name ocw-1` for a worker with no pool. Exit codes: 0 ok, 2 usage, 3 the server refused the key or signature (or your login), 4 the pool is full, 5 OpenCode (`station add`: it never answered).
+
+The worker then registers its own session: `corntchap-cli station add --runtime opencode --new-session --wait-opencode 2m --dir <folder>`. With the cook's token the cook is the token's own and the pot comes from `worker.json`; the station is bound to the fire this machine runs (`GET /relay/me`; `--fire NAME` picks another, `--no-fire` leaves it unbound); `--new-session` creates an OpenCode session (1.x `POST /session?directory=`, v2 `POST /api/session`), or reuses this cook's station of that folder while OpenCode still has its session, so a restart never piles up sessions. `corntchap-cli station bind <id> [fire]` binds an existing station (`--off` unbinds it), `cook setup <name> --fire <fire>` and `cook wake add <cook> --type relay --fire <fire>` bind a cook's relay target, and the fire logs `relay: connected as fire <name>` when it connects. `fire doctor` lists each station as bound to this fire, bound to another one, or unbound. The console shows a fire chip on every station (an unbound one reads "any fire", a warning), lists "Stations on this fire" on the fire's page, and has a fire picker when you add a relay wake target.
+
 ### What a cook may do: grants
 
 **Roles.** A person is a `super_admin`, an `orchestrator` or a `member` (cooks and fires are always members and act through their owner). A super-admin runs the instance: people and their roles, enabling and disabling people, the Forges (git hosts), the any-URL cloud targets (webhook, Coder, a Devin or GitHub API at another URL, a Claude routine at another host), and every team, pot, cook and fire. An orchestrator creates and manages their own teams, pots, cooks, fires and wake targets (relay, a Claude routine on Anthropic's host, GitHub comments and Devin on their default hosts), and sees a people directory (handle, display name, role: no contact details) to add people to their teams, and the usage of their own cooks and the pots they own. They cannot touch other people's resources: an orchestrator who owns a team may take a member's cook out of the team, but not rotate, disable, delete or reconfigure it. A member works in the teams they are put in and manages the cooks they own. Owning a team (the `owner` role) and creating teams need the orchestrator role; if an owner is demoted the owner row stays but its powers are dormant until they are an orchestrator again. Super-admins set roles with `corntchap-cli user role <handle> super-admin|orchestrator|member` (MCP `set_role`, console Users page); the IdP roles `corntchap-admin` and `corntchap-orchestrator` set the role at each sign-in for people whose role was never set by hand. The last super-admin who can sign in cannot be demoted. A cook's `admin` grant passes on its owner's role, so an orchestrator's cook is never a super-admin.

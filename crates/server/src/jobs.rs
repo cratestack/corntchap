@@ -408,6 +408,10 @@ pub async fn retain(state: &AppState) -> Result<(), sqlx::Error> {
     if let Err(e) = crate::kg::enqueue::retain_jobs(&state.db).await {
         tracing::warn!("kg job retention: {e}");
     }
+    // Worker mint nonces only matter inside the signature's time window.
+    sqlx::query("delete from worker_mint_nonces where at < now() - interval '1 hour'")
+        .execute(&state.db)
+        .await?;
     // Cloud runs (stations) that ended are kept as long as the events that mention them.
     sqlx::query(
         "delete from stations where kind = 'cloud-run' and ended_at < now() - interval '90 days'",
@@ -1043,13 +1047,29 @@ impl Dispatcher {
                             None
                         }
                     };
+                // the fires it goes to: the station's, else its targets' (every non-dedicated fire of
+                // the owner when any is unbound). A routing failure fails closed: no wake is better
+                // than a broadcast that a bound session was never meant to get (the next pass retries).
+                let fires = match crate::stations::wake_fires(
+                    &mut conn,
+                    c.agent_id,
+                    crate::stations::payload_fire(station.as_ref()),
+                )
+                .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!("wake routing failed, no wake sent: {e}");
+                        return false;
+                    }
+                };
                 let _ = emit(
                     &mut conn,
                     Some(project),
                     None,
                     "wake",
                     Some(crate::state::RESTAURANT),
-                    json!({"agent": c.agent, "agent_id": c.agent_id, "project": key, "station": station}),
+                    json!({"agent": c.agent, "agent_id": c.agent_id, "project": key, "station": station, "fires": fires}),
                 )
                 .await;
             }

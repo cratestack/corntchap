@@ -15,6 +15,7 @@ use crate::{
     error::{Error, Result},
     service,
     state::{AppState, Principal},
+    stations,
 };
 
 pub const MAX_WAIT_S: i64 = 55;
@@ -72,6 +73,8 @@ pub async fn relay_stream(
                 .await?
         }
     };
+    // A worker's own fire is dedicated: only wakes that list it (see stations::is_dedicated).
+    let dedicated = stations::is_dedicated(&state.db, relay.id).await?;
     let mut rx = state.events.subscribe();
     let relay_id = relay.id;
     let s = async_stream::stream! {
@@ -86,10 +89,18 @@ pub async fn relay_stream(
                 "select e.seq, e.payload, e.at from events e
                  where e.seq > $1 and e.kind = 'wake'
                    and (e.payload->>'agent_id')::uuid in (select id from principals where owner_id = $2 and kind = 'agent')
+                   -- a wake routed to fires (see stations::wake_fires) goes only to those; one without
+                   -- `fires` (or with null) is for every fire of the owner that is not dedicated (a
+                   -- worker's own fire gets only what lists it). Replay is filtered the same way.
+                   and (case when jsonb_typeof(e.payload->'fires') = 'array'
+                             then e.payload->'fires' @> jsonb_build_array($3::text)
+                             else not $4 end)
                  order by e.seq limit 100",
             )
             .bind(last)
             .bind(owner)
+            .bind(relay_id.to_string())
+            .bind(dedicated)
             .fetch_all(&state.db)
             .await
             .unwrap_or_default();
@@ -206,6 +217,11 @@ pub struct RunReport {
     /// "started" or "finished"
     pub event: String,
     pub exit_code: Option<i32>,
+    /// The station (st_...) the run resumed, if it was one. A run that ends with exit code 0 binds
+    /// an unbound station to this fire when a wake routed to this fire named it, or the cook has a
+    /// relay target bound to it (see [`stations::adopt`]).
+    #[serde(default)]
+    pub station: Option<String>,
 }
 
 /// The relay reports which of its owner's agents is awake, so the board can show it.
@@ -235,6 +251,19 @@ pub async fn report_run(
     .await?;
     let (agent_id, project_id) =
         row.ok_or_else(|| Error::NotFound("unknown agent or project".into()))?;
+    // a worker's fire reports only for the cooks that have a relay target bound to it
+    if stations::is_dedicated(&state.db, relay.id).await? {
+        let served: bool = sqlx::query_scalar(
+            "select exists (select 1 from wake_targets where agent_id = $1 and type = 'relay' and fire_id = $2)",
+        )
+        .bind(agent_id)
+        .bind(relay.id)
+        .fetch_one(&state.db)
+        .await?;
+        if !served {
+            return Err(Error::NotFound("unknown agent or project".into()));
+        }
+    }
     let mut c = state.db.acquire().await?;
     service::emit(
         &mut c,
@@ -245,5 +274,12 @@ pub async fn report_run(
         json!({"agent": r.agent, "exit_code": r.exit_code}),
     )
     .await?;
-    Ok(Json(json!({"ok": true})))
+    let mut adopted = false;
+    if kind == "run.finished"
+        && r.exit_code == Some(0)
+        && let Some(st) = r.station.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        adopted = stations::adopt(&state.db, &relay, st, agent_id).await?;
+    }
+    Ok(Json(json!({"ok": true, "adopted": adopted})))
 }

@@ -126,6 +126,8 @@ type WakeTargetView {
   target String?
   /// The page of the latest session this target started (claude-routine and devin), when there is one.
   session_url String?
+  /// relay: the fire this target is bound to (its wakes reach only that fire). Absent: unbound, so every non-dedicated fire of the cook's owner (a worker's own fire is dedicated and never gets such a wake).
+  fire String?
 }
 
 type WakeTargetAdded {
@@ -134,6 +136,8 @@ type WakeTargetAdded {
   type String
   /// claude-routine: the text to put in the routine's prompt, so each run acts on the corntchap wake.
   routine_prompt String?
+  /// relay: the fire the target is bound to.
+  fire String?
 }
 
 type GrantsView {

@@ -12,7 +12,8 @@ part of "../corntchap.cstack"
 /// @param label A short name shown in the console, e.g. ai-helm (feature-x).
 /// @param repo The pot's repository (its alias) the directory is a checkout of.
 /// @param confined true when the session cannot leave its folder (a sandbox, a harness locked to one directory): claim_next hands it only tasks about its repo or about none.
-mutation procedure stationRegister(project: String, runtime: String, session: String, cook: String?, directory: String?, label: String?, repo: String?, confined: Boolean?): StationView
+/// @param fire The fire (relay of the cook's owner, by name) that serves this session: its wakes reach only that fire. Default: unbound, so the fires of the cook's bound relay targets serve it, else every non-dedicated fire of the owner; for a station that is already bound, the default keeps its fire, and `-` unbinds it.
+mutation procedure stationRegister(project: String, runtime: String, session: String, cook: String?, directory: String?, label: String?, repo: String?, confined: Boolean?, fire: String?): StationView
   @allow(auth() != null)
   @mcp(tool: "register_station", description: "Register an agent session as a station of a cook in a pot, so wakes resume that very session. Usually done by `corntchap-cli station scan`; a cook that knows its own session id can register itself. Say confined=true when you cannot leave your folder. The answer carries the pot's guide (how we work here) and what_now tells you what to do next.")
 
@@ -47,7 +48,15 @@ mutation procedure stationStart(project: String, cook: String?, task: String?, p
 /// @param kind session (registered agent sessions) or cloud-run (one station per cloud run, ended ones too). Without it: the sessions and the cloud runs still going.
 /// @param live true: only sessions and cloud runs that have not ended; false: only ended cloud runs.
 /// @param q Only stations whose label, folder or session id contains this (any case).
+/// @param fire Only stations bound to this fire (relay, by name).
 /// @param page limit (default 25, at most 200) and cursor.
-procedure stationPage(project: String?, cook: String?, kind: String?, live: Boolean?, q: String?, page: CursorPageInput?): CursorPage<StationView>
+procedure stationPage(project: String?, cook: String?, kind: String?, live: Boolean?, q: String?, fire: String?, page: CursorPageInput?): CursorPage<StationView>
   @allow(auth() != null)
-  @mcp(tool: "list_stations", description: "Registered agent sessions (stations): yours as a cook, or those of the cooks you own, with the tasks each holds or waits on, a page at a time (items, nextCursor). Narrow with project, cook, kind, live or q.")
+  @mcp(tool: "list_stations", description: "Registered agent sessions (stations): yours as a cook, or those of the cooks you own, with the tasks each holds or waits on, a page at a time (items, nextCursor). Narrow with project, cook, kind, live, q or fire; each carries the fire that serves it (absent: unbound: the fires of the cook's bound relay targets, else every non-dedicated fire of its owner).")
+
+/// Bind a station to a fire, or unbind it again.
+/// @param id Station id, e.g. st_1a2b3c4d5e.
+/// @param fire The fire (relay of the cook's owner, by name): the station's wakes then reach only that fire. Leave out to unbind: the fires of the cook's bound relay targets serve it again, else every non-dedicated fire of the owner.
+mutation procedure stationSetFire(id: String, fire: String?): StationView
+  @allow(auth() != null)
+  @mcp(tool: "set_station_fire", description: "Bind a registered session (station) to the fire (relay of the cook's owner) that serves it, so its wakes reach only that fire; without fire, unbind it (the fires of the cook's bound relay targets serve it again, else every non-dedicated fire of the owner). The cook, its owner and admins may. Only sessions: a cloud run has no fire.")

@@ -601,6 +601,11 @@ pub fn stations_table(v: &Value) -> String {
                 plain(s(x, "cook")),
                 plain(s(x, "project")),
                 plain(s(x, "runtime")),
+                match x["fire"].as_str() {
+                    Some(f) if x["fire_lit"] == true => plain(f),
+                    Some(f) => plain(format!("{f} (dark)")),
+                    None => dim_cell("unbound"),
+                },
                 plain({
                     let w = x["label"]
                         .as_str()
@@ -627,6 +632,7 @@ pub fn stations_table(v: &Value) -> String {
             "cook",
             "pot",
             "runtime",
+            "fire",
             "label",
             "tasks",
             "last woken",
