@@ -181,7 +181,7 @@ async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, boo
         "select path, files, symbols, lines from kg_modules
           where repo_id = $1 and path <> '' and path like $2 escape '\\'
             and position('/' in substr(path, $3)) = 0
-          order by path collate "C" limit $4",
+          order by path collate \"C\" limit $4",
     )
     .bind(repo)
     .bind(&like)
@@ -194,7 +194,7 @@ async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, boo
                 (select count(*) from kg_nodes n where n.file_id = f.id and n.kind not in ('file', 'doc', 'section'))
            from kg_files f
           where f.repo_id = $1 and f.path like $2 escape '\\' and position('/' in substr(f.path, $3)) = 0
-          order by f.path collate "C" limit $4",
+          order by f.path collate \"C\" limit $4",
     )
     .bind(repo)
     .bind(&like)
