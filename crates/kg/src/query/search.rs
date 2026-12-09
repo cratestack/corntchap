@@ -2,7 +2,7 @@
 //!
 //! Each lane yields at most [`LANE_ROWS`] ranked candidates across all the repositories asked for; the lanes are fused
 //! in Rust (`fuse`, pure and unit tested) as `sum(weight / (60 + rank))`, grouped per symbol (a symbol's best chunk),
-//! with `0.05 * node rank` as a tie-break. An exact name match always ranks above everything else.
+//! with the node rank breaking ties. An exact name match always ranks above everything else.
 use super::{EXCERPT_CHARS, Symbol, escape_like, truncate_chars};
 use crate::model::Model;
 use anyhow::Result;
@@ -13,7 +13,6 @@ use uuid::Uuid;
 
 pub const LANE_ROWS: i64 = 50;
 const RRF_K: f64 = 60.0;
-const PRIOR: f64 = 0.05;
 const W_TEXT: f64 = 1.0;
 const W_VECTOR: f64 = 1.0;
 const W_NAME_EXACT: f64 = 2.0;
@@ -162,17 +161,14 @@ pub(crate) fn fuse(lanes: &[LaneRows], limit: usize) -> Vec<Fused> {
             prior.insert(c.key, c.prior);
         }
     }
-    let mut out: Vec<Fused> = by_key
-        .into_values()
-        .map(|mut f| {
-            f.score += PRIOR * f64::from(prior.get(&f.key).copied().unwrap_or(0.0));
-            f
-        })
-        .collect();
+    // The node rank only breaks ties: added to the score it outweighed a lane's first place (1/61).
+    let rank = |f: &Fused| prior.get(&f.key).copied().unwrap_or(0.0);
+    let mut out: Vec<Fused> = by_key.into_values().collect();
     out.sort_by(|a, b| {
         b.exact
             .cmp(&a.exact)
             .then(b.score.total_cmp(&a.score))
+            .then(rank(b).total_cmp(&rank(a)))
             .then(a.key.cmp(&b.key))
     });
     out.truncate(limit);
