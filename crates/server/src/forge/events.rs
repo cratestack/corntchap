@@ -1003,7 +1003,7 @@ async fn push(
     let c = &mut *tx;
     // The code graph follows the forge's default branch: a push to it queues an index of that commit (a
     // repository nobody follows is not in `kg_repos`, and a push to another branch does nothing here).
-    let indexing = index_push(c, &repo.norm_url, branch, sha).await?;
+    let indexing = Box::pin(index_push(c, &repo.norm_url, branch, sha)).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "select id from forge_prs where provider = $1 and lower(repo) = lower($2) and head_branch = $3 and state = 'open' and head_sha <> $4
          order by id for update",

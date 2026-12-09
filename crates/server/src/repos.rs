@@ -272,7 +272,15 @@ pub(crate) async fn insert_repo(
     .await?;
     sync_repo_url(c, project).await?;
     // The graph of a repository every pot shares: queued once, whoever adds it (a `ready` one gets no job).
-    crate::kg::enqueue::enqueue(c, &norm, url, None, "repo_added", None).await?;
+    Box::pin(crate::kg::enqueue::enqueue(
+        c,
+        &norm,
+        url,
+        None,
+        "repo_added",
+        None,
+    ))
+    .await?;
     Ok(json!({"name": name, "url": url, "default_branch": branch, "depends_on": []}))
 }
 
@@ -348,7 +356,7 @@ pub async fn remove_repo(db: &PgPool, p: &Principal, project: &str, name: &str) 
         .await?;
     sync_repo_url(&mut tx, id).await?;
     if let Some(norm) = &norm {
-        crate::kg::enqueue::orphan_if_unused(&mut tx, norm).await?;
+        Box::pin(crate::kg::enqueue::orphan_if_unused(&mut tx, norm)).await?;
     }
     service::emit(
         &mut tx,
