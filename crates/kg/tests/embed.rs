@@ -152,3 +152,67 @@ async fn query_prefix_and_cache() {
     e.query("other").await.unwrap();
     assert_eq!(m.requests().len(), 2);
 }
+
+fn refuse() -> Fault {
+    Fault::Status {
+        code: 400,
+        body: "input too long".into(),
+        retry_after: None,
+    }
+}
+
+#[tokio::test]
+async fn request_paths_make_one_attempt() {
+    let m = MockEmbed::start().await;
+    let e = Embedder::new(cfg(&m));
+    m.push_fault(Fault::Status {
+        code: 503,
+        body: "busy".into(),
+        retry_after: None,
+    });
+    // one attempt: the 503 is the answer (embed would have retried and succeeded)
+    let err = e.embed_once(&s(&["a"])).await.unwrap_err();
+    assert!(matches!(err, EmbedError::Transient(_)), "{err}");
+    assert_eq!(m.requests().len(), 1);
+    m.push_fault(Fault::Status {
+        code: 503,
+        body: "busy".into(),
+        retry_after: None,
+    });
+    assert!(e.query_once("q").await.is_err());
+    assert_eq!(m.requests().len(), 2);
+    // and the same call works when the endpoint does
+    assert_eq!(e.embed_once(&s(&["a"])).await.unwrap().len(), 1);
+    assert_eq!(e.query_once("q").await.unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn a_refused_input_is_marked_and_the_rest_keep_their_vectors() {
+    let m = MockEmbed::start().await;
+    let e = Embedder::new(EmbedConfig {
+        batch: 10,
+        ..cfg(&m)
+    });
+    // the whole batch is refused, then the first half's single input; the others go through
+    m.push_fault(refuse());
+    m.push_fault(refuse());
+    let out = e.embed_lenient(&s(&["aaa", "bbb"])).await.unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out[0].is_none(), "the refused input is marked");
+    assert_eq!(out[1].as_deref(), Some(vector("bbb").as_slice()));
+    // an endpoint that is down is an error, not a verdict on the inputs
+    let m2 = MockEmbed::start().await;
+    let e2 = Embedder::new(EmbedConfig {
+        batch: 10,
+        ..cfg(&m2)
+    });
+    for _ in 0..4 {
+        m2.push_fault(Fault::Status {
+            code: 503,
+            body: "down".into(),
+            retry_after: None,
+        });
+    }
+    let err = e2.embed_lenient(&s(&["a", "b"])).await.unwrap_err();
+    assert!(matches!(err, EmbedError::Transient(_)), "{err}");
+}

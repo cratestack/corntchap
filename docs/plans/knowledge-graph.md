@@ -1,6 +1,6 @@
 # Plan: code knowledge graph per repository, and the pantry as a graph
 
-Status: designed, not started. Versions were checked against the registries on 2026-12-08 (table at the end); check them again before building.
+Status: implemented (code graph, pantry graph, console), reviewed once (PR cratestack/corntchap#113); the review's fixes are in the text below and folded into sections 1, 2 and 8. Versions were checked against the registries on 2026-12-08 (table at the end); check them again before building.
 
 What it gives an agent on a pot's MCP URL (`/mcp/<POT>`): for every repository of the pot, a graph of the default branch (files, symbols, docs, calls, containment, doc mentions) with hybrid search (meaning + words + names), navigation (callers, callees, neighbours, paths, outlines) and an "explain" view per directory, file or symbol. The pantry becomes a graph too: memories link to each other, to tasks and to code, are embedded, and recall follows the links.
 
@@ -16,7 +16,7 @@ Basis: [lightbridge-code-intelligence](https://github.com/ADORSYS-GIS/lightbridg
 6. **Embeddings:** one model per deployment, any OpenAI-compatible `/embeddings` endpoint the operator runs. Recommended: TEI `cpu-1.10.1` serving `Qwen/Qwen3-Embedding-0.6B` (Apache-2.0, 1024 dims). Store `halfvec`, index with HNSW per model (expression + partial index created at runtime), so the dimension is config, not migration. Without an endpoint everything works except the vector lane.
 7. **pgvector version:** pin **0.8.7** now (in PGDG, in CNPG `standard` images, Docker `0.8.7-pg18-trixie`); 1.0.0 shipped today (2026-12-08) and is not in PGDG/CNPG yet. Move with `alter extension vector update` once it is; the queries below are 1.0-safe (no distance filter in `where` under an index scan).
 8. **Markdown:** add `.md` support **upstream in lci-codegraph** (heading sections, `links_to` and `mentions` edges) with pulldown-cmark, not tree-sitter-md (0.5.4 needs tree-sitter 0.27, codegraph pins 0.26). Until the rev bump, `.md` is indexed as codegraph's `text` windows.
-9. **"Understanding" layer:** v1 is deterministic (module digests, ranks, docs that mention the code) plus agent-written memories linked to code. LLM summaries are an optional phase behind `KG_SUMMARY_URL` (OpenAI-compatible chat), module level only, cached by digest hash.
+9. **"Understanding" layer:** deterministic (module digests, ranks, docs that mention the code) plus agent-written memories linked to code. There are no model-written summaries: `kg_modules.summary*` columns are reserved and nothing writes them (a later phase, if ever, behind its own settings).
 10. **Memories:** keep `memories.task_id` as the "learned on" edge; new `memory_links` for everything else; links to code store the repository's `norm_url` + path / symbol key (survive a repo being removed and re-added, and re-indexing). Hard cutover: `recall` becomes hybrid + graph-expanded in the same release, no flag.
 11. **Migrations:** this lands before the workers plan, so it takes `0044_code_graph.sql` and `0045_memory_graph.sql`; `docs/plans/workers.md` renumbers to 0046.
 12. **lci-codegraph dependency:** it is **not on crates.io** (`/api/v1/crates/lci-codegraph` → 404; only tag `v0.2.0` is pushed; `main` = release commit `a031b0f`, 0.3.0, 2026-09-14). Depend by git rev like LCI does; needs push rights on ADORSYS-GIS/lci-codegraph for the upstream changes (who reviews?).
@@ -26,7 +26,7 @@ Basis: [lightbridge-code-intelligence](https://github.com/ADORSYS-GIS/lightbridg
 
 - **One graph per repository, not per pot.** Key: `kg_repos.norm_url` = `repos::normalize_git_url` (the same value as `project_repos.norm_url`). No FK to `project_repos`: the join is on `norm_url`, so every pot that has the repository reads the same graph.
 - **Snapshot:** only the latest indexed commit is kept (`kg_repos.indexed_sha`). History lives in `kg_jobs` (30 days). A new commit is applied in place, in one transaction: readers see the old snapshot until commit (MVCC), never a half-written one (LCI ADR-0117/0120: whole or absent).
-- **Access control:** a caller may read a repository's graph iff it can see a pot that has it: `service::project_by_key(project)` (team member or super-admin) and a `project_repos` row of that pot with the alias, then `kg_repos` by `norm_url`. Pot-URL tokens are already confined to their pot by `mcp_compat::pot_args`. Memories never cross pots, even when two pots share a graph.
+- **Access control:** the graph is indexed once, but a caller may read it iff (a) it can see a pot that has the repository (`service::project_by_key(project)`: team member or super-admin; a `project_repos` row of that pot with the alias, then `kg_repos` by `norm_url`) **and** (b) that pot's team may read the graph: `kg_repos.public` (an anonymous GitHub `GET /repos/{owner}/{repo}` answered 200 with `private: false` at the last index, refreshed on every index; an inconclusive answer keeps the old value) or a row in `kg_repo_teams (repo_id, team_id)`. The team of the **first pot that added the repository** (the add that created the graph, or brought it back from an orphan) gets the row; a pot of another team that adds the same private repository gets none, so its tools answer NotFound "this repository's graph belongs to another team" (`kg::access::DENIED`) and its `RepoIndexView` shows `state: no_access`. A super-admin shares a graph with another team by the MCP tool `share_repo_index(repo_url, team)`. Applied in `kg::access` (`scope`/`scopes`), the code tools, the memory-link resolution (`symbol_exists`, `missing_symbols`, `symbol_neighbours`, `code_auto_links`: a link into a graph the pot's team cannot read is taken as given, so it is no oracle for its symbols), `what_now`, and the SQL of `repos::repo_json` (the `index` of a pot's repositories). `shared_pots` counts only the pots the caller can see (the pots of the pot's own team in the pot listing's SQL). Migration 0044 gives each existing graph the team of the first pot that had it. Pot-URL tokens are already confined to their pot by `mcp_compat::pot_args`. Memories never cross pots, even when two pots share a graph.
 - **Dedupe:** `kg_repos` is unique by `norm_url`; `kg_jobs` has at most one queued job per (repo, kind) (newest sha wins) and one running job per repo; a job whose sha equals `indexed_sha` is `skipped`. Ten pots adding the same url index it once.
 - **Triggers** (all call `kg::enqueue`, which upserts `kg_repos` and the job, and `pg_notify('kg', repo_id)`):
   - `repos::insert_repo` (behind `add_repo`, `add_repos` / `forge::pick::add_many`, and `create_project` with `repo_url`): in the caller's transaction. A repo that is already `ready` gets no job.
@@ -49,14 +49,14 @@ Basis: [lightbridge-code-intelligence](https://github.com/ADORSYS-GIS/lightbridg
 5. Extract (`spawn_blocking`, timeout `KG_INDEX_TIMEOUT_MIN`=30): read the tar.gz (tar 0.4.46 + flate2), strip the archive's top folder, drop paths matched by `lci_codegraph::IgnoreList` (defaults + `KG_IGNORE_GLOBS`), cap `KG_MAX_FILES` (50 000), and push each file as a `RawInput` into `lci_codegraph::Indexer` (`build_graph: true`, `extract_pdfs: KG_EXTRACT_PDFS`=false). `kg::extract::snapshot(output)` maps it to rows (section 3).
 6. Diff: `kg::store::changed_files(repo, files)` compares `content_sha` with `kg_files`.
 7. Embed (outside the transaction): chunks of changed files whose `embed_sha` has no vector anywhere (`kg::store::known_vectors`, any repo, same model) go to the endpoint in batches of `KG_EMBED_BATCH` (32), `KG_EMBED_CONCURRENCY` (2) in flight. Vectors are written to `kg_pending_vectors` as they arrive, so a crash or retry never pays twice. Chunks of unchanged files keep their vectors even when their callers/callees header moved; `full_rebuild` refreshes those.
-8. Apply (`kg::store::apply`, one transaction, `set local statement_timeout = '15min'`, writes in pages of 5 000 rows): files upserted/removed; nodes and chunks of changed or removed files deleted and re-inserted; synthetic nodes (`route:`, `service:`) and **all edges** replaced (edges are cheap and resolution may change anywhere); ranks and fan-in/out updated for every node; modules replaced; `kg_repos` gets `indexed_sha`, `indexed_at`, `stats`, `state = 'ready'`, `error = null`. Then `kg_pending_vectors` rows of the job are deleted.
+8. Apply (`kg::store::apply`, one transaction serialized per repository by `pg_advisory_xact_lock` on the repository id (no row lock: webhooks, `add_repo` and the poll never wait for a running apply), `set local statement_timeout = '15min'`, writes in pages of 5 000 rows): files upserted/removed; nodes and chunks of changed or removed files deleted and re-inserted; synthetic nodes (`route:`, `service:`) and **all edges** replaced (edges are cheap and resolution may change anywhere); ranks and fan-in/out updated for every node; modules replaced; `kg_repos` gets `indexed_sha`, `indexed_at`, `stats`, `state = 'ready'`, `error = null`. Then `kg_pending_vectors` rows of the job are deleted.
 9. Events: the first successful index of a repository, and the first success after a failure, emit `kg.indexed` (actor `restaurant`) in every pot that has it, with `{repo, sha, files, symbols, chunks, changed_files, took_s}`. Routine updates emit nothing (the status is in `list_repo_index`).
 
 **Embedding endpoint down:** do not fail the snapshot. Apply with `embedding = null` for the missing chunks, record `stats.embedded < stats.chunks`, enqueue `kind = 'embed'` with backoff. Search keeps the text and name lanes meanwhile.
 
-**Failures** become restaurant decisions: `restaurant::decide` with decision `kg.index_failed`, reason `no_access | unsupported_host | too_large | too_many_files | fetch | parse_timeout | db`, a `why` sentence ("install the GitHub App on acme/api, or make it public"), keyed by `norm_url`, quiet 6 h, written in every pot that has the repository. `kg_repos.state = 'failed'`, `error = {reason, why, at, attempts}`. Retry with backoff 1 m, 5 m, 30 m, 2 h, then daily; `no_access` and `unsupported_host` wait for the next push/poll/manual reindex instead. A worker that dies mid-job: its lease lapses, the leader re-queues it (`attempts` kept).
+**Failures** become restaurant decisions: `restaurant::decide` with decision `kg.index_failed`, reason `no_access | unsupported_host | too_large | too_many_files | fetch | parse_timeout | gave_up | db`, a `why` sentence ("install the GitHub App on acme/api, or make it public"), keyed by `norm_url`, quiet 6 h, written in every pot that has the repository. `kg_repos.state = 'failed'`, `error = {reason, why, at, attempts}`. Retry with backoff 1 m, 5 m, 30 m, 2 h, then daily, **at most 8 attempts** (then `gave_up`: only a push, a manual reindex or the once-a-day poll tries again); `no_access`, `unsupported_host` and `gave_up` wait for the next push/poll/manual reindex instead. A GitHub rate limit (403/429 with `retry-after` or `x-ratelimit-remaining: 0`) is a transient `fetch` failure that waits at least what GitHub says, never `no_access`. A worker that dies mid-job: its lease lapses, the leader re-queues it (`attempts` kept, `lapses` counted); a job whose lease lapsed 3 times is failed for good (`gave_up`). Error texts never carry a URL's query string (codeload's redirect holds a token). `embed` jobs never fail the repository: an error requeues the job (8 attempts, then the job fails, the snapshot stays readable). `finish` and `fail` only act on a job the worker still owns (`worker = me and state = 'running'`).
 
-**Resources:** one job per worker at a time (`KG_WORKER_CONCURRENCY`=1); memory is dominated by the source text held by the `Indexer` (bounded by the archive cap); k8s `kg-worker`: requests 500m/1Gi, limits 2 CPU/3Gi. Inline mode uses the same caps; large installs should run the separate worker. PDF extraction stays off by default: codegraph documents its residual PDF risks and recommends process isolation.
+**Resources:** one job per worker at a time (`KG_WORKER_CONCURRENCY`=1); memory is dominated by the source text held by the `Indexer` (bounded by the archive cap); an archive may unpack to at most `KG_MAX_UNPACKED_MB` (2048) in total (a gzip bomb fails `too_large`), and the extraction checks a cancel flag per file, raised when `KG_INDEX_TIMEOUT_MIN` passes, so a timed-out job does not run on unseen; k8s `kg-worker`: requests 500m/1Gi, limits 2 CPU/3Gi. Inline mode (the default, so a one-binary install indexes) uses the same caps on the API process's own CPU and disk; **large installs (big monorepos, many pots) should run the separate `kg-worker` and set `KG_WORKER=off` on the server.** PDF extraction stays off by default: codegraph documents its residual PDF risks and recommends process isolation.
 
 **Security:** repository content is untrusted. It is parsed only in the worker; tool output carries code as data (excerpts, with path and lines). Agents should treat README instructions in results like any file they read.
 
@@ -92,21 +92,32 @@ create table kg_repos (
   state text not null default 'queued' check (state in ('queued','indexing','ready','failed','orphaned')),
   error jsonb,                              -- {reason, why, at, attempts}
   stats jsonb not null default '{}',        -- files, symbols, chunks, edges, embedded, langs, calls_resolved, ...
+  public boolean not null default false,    -- anonymous GET /repos/{owner}/{repo} said private:false at the last index; anyone may read
+  polled_at timestamptz,                    -- the leader's last head poll: the poll rotates through the ready repositories
   orphaned_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 create trigger kg_repos_touch before update on kg_repos for each row execute function touch_updated_at();
+create index kg_repos_poll on kg_repos (polled_at nulls first) where state in ('ready', 'failed');
+
+-- Who may read a private repository's graph: the team of the first pot that added it, and the teams a super-admin shared it with.
+create table kg_repo_teams (
+  repo_id uuid not null references kg_repos(id) on delete cascade,
+  team_id uuid not null references teams(id) on delete cascade,
+  primary key (repo_id, team_id)
+);
 
 create table kg_jobs (
   id bigint generated always as identity primary key,
   repo_id uuid not null references kg_repos(id) on delete cascade,
-  kind text not null default 'index' check (kind in ('index','embed','summarize')),
+  kind text not null default 'index' check (kind in ('index','embed')),
   sha text,                                 -- null: the branch head when the job starts
   full_rebuild boolean not null default false,
   reason text not null check (reason in ('repo_added','push','poll','manual','retry','model','migration')),
   state text not null default 'queued' check (state in ('queued','running','done','failed','skipped')),
   attempts int not null default 0,
+  lapses int not null default 0,            -- times the lease lapsed while running (the leader fails the job at 3)
   run_after timestamptz not null default now(),
   worker text,
   lease_until timestamptz,
@@ -214,7 +225,7 @@ create table kg_modules (
   used_by jsonb not null,                   -- [{path, calls}]
   docs jsonb not null,                      -- [{qual, heading}] README / doc sections of or about it
   digest_sha bytea not null,                -- of the above: a summary is regenerated only when it changes
-  summary text, summary_model text, summary_sha bytea, summarized_at timestamptz,
+  summary text, summary_model text, summary_sha bytea, summarized_at timestamptz,   -- reserved: nothing writes a summary
   primary key (repo_id, path)
 );
 
@@ -314,6 +325,7 @@ Declared in new `schema/procedures/code.cstack` and `schema/types/code.cstack`; 
 | `explain_code` (`codeExplain`) | project, repo?, target? (directory, file or symbol; default the repository root) | `CodeExplainView {target, kind (repo, module, file, symbol), summary?, summary_source? (memory, model), files, symbols, langs, top, entry, deps, used_by, children (≤50, `more`), docs, memories, index}` |
 | `list_repo_index` (`repoIndexPage`) | project, page? | `CursorPage<RepoIndexView {repo, url, branch, state, sha, indexed_at, files, symbols, chunks, embedded, languages, error, error_reason, queued_sha, shared_pots (count only)}>` |
 | `reindex_repo` (`repoReindex`, mutation) | project, repo, full? | `RepoIndexView`; same managers as `add_repo` |
+| `share_repo_index` (`repoShare`, mutation, super-admins only) | repo_url, team | `RepoShareView {repo, team, added, public, teams[]}`: lets a team's pots read a private repository's graph (section 1) |
 | `link_memory` (`memoryLink`, mutation) | project, key, to (`memory:<key>`, `task:PAY-3`, `repo:<alias>`, `file:<alias>:<path>`, `symbol:<alias>:<qual>`), rel? (`relates_to` default; `about` for repo/file/symbol), note? | `MemoryLinksView {key, links: MemoryLinkView[], linked_from: MemoryLinkView[]}` |
 | `unlink_memory` (`memoryUnlink`, mutation) | project, key, to, rel? | `MemoryLinksView`; agents may unlink only links they made |
 | `memory_neighbors` (`memoryNeighbors`) | project, key, rel?, depth? (1, max 3), page? | `CursorPage<MemoryEdgeView {rel, direction, depth, target_kind, memory?: MemoryView (excerpt), task?, repo?, path?, symbol?: SymbolView, stale}>` |
@@ -327,7 +339,7 @@ Changed tools: `recall` (+ `about?`, `expand?` default true; `MemoryView` gains 
 1. **Structure, at index time:** `kg_modules` per directory (files, symbols, languages, top symbols by PageRank, entry points: routes, `main`, symbols called from other modules; module-to-module call counts both ways) and per symbol (fan in/out, rank). Deterministic, cheap, shared across pots.
 2. **Docs as meaning:** markdown sections are chunks with embeddings and `mentions`/`links_to` edges, so `explain_code` shows the README and doc sections of a directory and every section that mentions its symbols; `code_search scope=docs` finds intent ("how is the lease renewed?").
 3. **What agents learned:** memories linked `about` the target (this pot's), shown first. The INSTRUCTIONS ask agents to save module understanding there. No server-side model needed.
-4. **Model summaries (optional, phase 6):** with `KG_SUMMARY_URL` + `KG_SUMMARY_MODEL` (OpenAI-compatible `/chat/completions`, self-hosted), a `summarize` job per repository after each index writes `kg_modules.summary` for modules whose `digest_sha` changed, bottom-up, input = digest + doc sections + top signatures (never whole files), at most `KG_SUMMARY_MAX_PER_RUN` (50). Shared across pots (derived from code only). Communities (Leiden) only if directories prove a poor proxy.
+4. **Model summaries:** not built (the `summary*` columns are reserved).
 
 ## 7. Console (mobile first, minimal)
 
@@ -337,7 +349,7 @@ Changed tools: `recall` (+ `about?`, `expand?` default true; `MemoryView` gains 
 
 ## 8. Ops
 
-**Config** (`state::Config`, `KG_*`): `KG_WORKER` (inline | off), `KG_WORKER_CONCURRENCY` (1), `KG_WORK_DIR`, `KG_MAX_ARCHIVE_MB` (512), `KG_MAX_FILES` (50000), `KG_INDEX_TIMEOUT_MIN` (30), `KG_IGNORE_GLOBS`, `KG_EXTRACT_PDFS` (false), `KG_POLL_MINUTES` (30), `KG_ORPHAN_DAYS` (7), `KG_EXACT_MAX` (50000); embeddings: `KG_EMBED_URL` (base, e.g. `http://tei/v1`; unset: no vector lane), `KG_EMBED_MODEL`, `KG_EMBED_DIMS` (sent as `dimensions` when the model allows it), `KG_EMBED_API_KEY_FILE` (optional), `KG_EMBED_BATCH` (32), `KG_EMBED_CONCURRENCY` (2), `KG_EMBED_MAX_CHARS` (8000), `KG_EMBED_QUERY_PREFIX` (Qwen3: `Instruct: Given a code search query, retrieve relevant code or documentation\nQuery: `); `KG_LOCAL_REPOS` (dev/tests: `norm_url=/path` pairs read from a local checkout instead of a forge); later `KG_SUMMARY_URL`, `KG_SUMMARY_MODEL`, `KG_SUMMARY_MAX_PER_RUN`. Our own names, not codegraph's `OPENAI_BASE_URL`: we do the HTTP ourselves (async, with the dedupe cache), and agent tooling in the same container often sets `OPENAI_*` for other purposes.
+**Config** (`state::Config`, `KG_*`): `KG_WORKER` (inline | off), `KG_WORKER_CONCURRENCY` (1), `KG_WORK_DIR`, `KG_MAX_ARCHIVE_MB` (512), `KG_MAX_FILES` (50000), `KG_INDEX_TIMEOUT_MIN` (30), `KG_IGNORE_GLOBS`, `KG_EXTRACT_PDFS` (false), `KG_POLL_MINUTES` (30), `KG_ORPHAN_DAYS` (7), `KG_EXACT_MAX` (50000), `KG_MAX_UNPACKED_MB` (2048); embeddings: `KG_EMBED_URL` (base, e.g. `http://tei/v1`; unset: no vector lane), `KG_EMBED_MODEL`, `KG_EMBED_DIMS` (sent as `dimensions` when the model allows it), `KG_EMBED_API_KEY_FILE` (optional), `KG_EMBED_BATCH` (32), `KG_EMBED_CONCURRENCY` (2), `KG_EMBED_MAX_CHARS` (8000), `KG_EMBED_QUERY_PREFIX` (Qwen3: `Instruct: Given a code search query, retrieve relevant code or documentation\nQuery: `); `KG_LOCAL_REPOS` (dev/tests: `norm_url=/path` pairs read from a local checkout instead of a forge); `KG_MAX_UNPACKED_MB` (2048: the total an archive may unpack to). Our own names, not codegraph's `OPENAI_BASE_URL`: we do the HTTP ourselves (async, with the dedupe cache), and agent tooling in the same container often sets `OPENAI_*` for other purposes.
 
 **Compose** (`compose.yaml`): `db` image `postgres:18` → `pgvector/pgvector:0.8.7-pg18-trixie` (same PGDATA layout; `corn` is superuser, so the migration creates the extension). New profile `embeddings`: `ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1` with `--model-id Qwen/Qwen3-Embedding-0.6B`, a model cache volume; `just setup` prints `KG_EMBED_URL`. `corntchap` keeps `KG_WORKER=inline`.
 
@@ -356,6 +368,8 @@ pg_ctlcluster 16 main start
 ```
 
 Everything in the schema must therefore run on PG 16 as well as 18 (no `uuidv7()`, no PG 17+ syntax).
+
+**Embedding model switch and request paths.** The deployment has one ACTIVE model (`kg_models.active`); worker and query side use its id and name, and only while the configured `KG_EMBED_MODEL` (and `KG_EMBED_DIMS` when set) is that model. `serve` and `kg-worker` refuse to start otherwise, telling the operator to run `corntchap kg-reembed`: it registers the new model, embeds every indexed repository's chunks under it into `kg_pending_vectors` (by `embed_sha`, so equal text is embedded once; readers are untouched and a failing endpoint stops it before anything changed), flips `active`, rebuilds every repository (a full rebuild that finds every vector pending, so no embedding calls), then drops the old model's HNSW index and clears its leftover vectors. Memories are re-embedded by the leader's `embed_pending` (their model id no longer matches). It is resumable. Embedding on a request path (a claim's vector lane, `recall`, `code_search`, `remember`'s embed-on-save) is one attempt within 2 s (`REQUEST_EMBED_TIMEOUT`), never retried; a recall embeds nothing (the leader's scheduled `embed_pending` embeds dirty memories, oldest first, settling a memory the endpoint refuses without a vector so it cannot starve the rest); a failed dimension probe is not repeated for 60 s. Each code tool call reads inside one `REPEATABLE READ READ ONLY` transaction (`kg::query::read_tx`), so a commit in between cannot mix two snapshots in one answer. The vector query inlines the model id and dimension so the partial HNSW index applies. A batch the endpoint refuses (fatal) is halved until the refused inputs stand alone (`Embedder::embed_lenient`); they are skipped, not retried for ever.
 
 ## 9. Upstream lci-codegraph changes (PR to ADORSYS-GIS/lci-codegraph)
 

@@ -18,7 +18,7 @@ use kg::{
     },
 };
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
@@ -109,6 +109,11 @@ fn rfc3339(t: Option<DateTime<Utc>>) -> Value {
     t.map(|t| json!(t.to_rfc3339())).unwrap_or(Value::Null)
 }
 
+/// `index` of an answer for a repository whose graph belongs to another team.
+pub fn denied_index_json(alias: &str) -> Value {
+    json!({"repo": alias, "sha": null, "indexed_at": null, "state": "no_access", "stale": false})
+}
+
 /// `index` of an answer.
 pub fn index_json(alias: &str, row: Option<&IndexRow>) -> Value {
     let i = index_info(row);
@@ -131,6 +136,15 @@ pub fn languages(v: &Value) -> Value {
             .map(|(language, files)| json!({"language": language, "files": files}))
             .collect(),
     )
+}
+
+/// A `RepoIndexView` of a repository whose graph belongs to another team: nothing of the graph is shown.
+pub fn denied_repo_index_json(alias: &str, url: &str) -> Value {
+    json!({
+        "repo": alias, "url": url, "branch": null, "state": "no_access", "sha": null, "indexed_at": null,
+        "files": 0, "symbols": 0, "chunks": 0, "embedded": 0, "languages": [],
+        "error": access::DENIED, "error_reason": "no_access", "queued_sha": null, "shared_pots": 1,
+    })
 }
 
 /// A `RepoIndexView`.
@@ -162,6 +176,13 @@ pub fn repo_index_json(alias: &str, row: Option<&IndexRow>, fallback_url: &str) 
     })
 }
 
+/// The `code` line of `what_now` for a repository whose graph belongs to another team.
+pub fn denied_code_line(alias: &str) -> String {
+    format!(
+        "{alias}: the code graph belongs to another team; a super-admin can share it with this pot's team (share_repo_index)."
+    )
+}
+
 /// The `code` line of `what_now`.
 pub fn code_line(alias: &str, row: Option<&IndexRow>) -> String {
     let i = index_info(row);
@@ -186,17 +207,34 @@ pub fn code_line(alias: &str, row: Option<&IndexRow>) -> String {
     }
 }
 
-const INDEX_SQL: &str = "select k.id, k.url, k.branch, k.state, k.indexed_sha, k.indexed_at, k.error, k.stats,
+/// $1 repository ids, $2 the viewer is a super-admin, $3 the viewer's principal id: `shared_pots` counts the pots the
+/// viewer can see, not every pot on the instance.
+fn index_sql() -> String {
+    format!(
+        "select k.id, k.url, k.branch, k.state, k.indexed_sha, k.indexed_at, k.error, k.stats,
         j.sha as queued_sha, (j.id is not null) as job_active,
-        (select count(distinct r.project_id) from project_repos r where r.norm_url = k.norm_url) as shared_pots
+        (select count(distinct r.project_id) from project_repos r join projects pr on pr.id = r.project_id
+          where r.norm_url = k.norm_url and {}) as shared_pots
    from kg_repos k
    left join lateral (select id, sha from kg_jobs j
                        where j.repo_id = k.id and j.kind = 'index' and j.state in ('queued', 'running')
                        order by (j.state = 'running') desc, j.id desc limit 1) j on true
-  where k.id = any($1)";
+  where k.id = any($1)",
+        crate::service::access_sql("$2", "$3")
+    )
+}
 
-async fn index_rows(c: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<Uuid, IndexRow>> {
-    let rows: Vec<IndexRow> = sqlx::query_as(INDEX_SQL).bind(ids).fetch_all(c).await?;
+async fn index_rows(
+    c: &mut PgConnection,
+    p: Option<&crate::state::Principal>,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, IndexRow>> {
+    let rows: Vec<IndexRow> = sqlx::query_as(sqlx::AssertSqlSafe(index_sql()))
+        .bind(ids)
+        .bind(p.is_some_and(|p| p.is_super_admin()))
+        .bind(p.map(|p| p.id).unwrap_or_else(Uuid::nil))
+        .fetch_all(c)
+        .await?;
     Ok(rows.into_iter().map(|r| (r.id, r)).collect())
 }
 
@@ -207,23 +245,30 @@ pub async fn what_now_line(
     project: Uuid,
     alias: Option<&str>,
 ) -> Result<Option<String>> {
-    let repos: Vec<(String, Option<Uuid>)> = sqlx::query_as(
-        "select r.name, k.id from project_repos r left join kg_repos k on k.norm_url = r.norm_url
+    let sql = format!(
+        "select r.name, k.id, coalesce({}, false), k.id is not null
+           from project_repos r join projects pr on pr.id = r.project_id
+           left join kg_repos k on k.norm_url = r.norm_url
           where r.project_id = $1 order by r.seq",
-    )
-    .bind(project)
-    .fetch_all(&mut *c)
-    .await?;
+        access::readable_sql("k", "pr.team_id")
+    );
+    let repos: Vec<(String, Option<Uuid>, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(project)
+        .fetch_all(&mut *c)
+        .await?;
     let at = match alias {
-        Some(a) => repos.iter().position(|(n, _)| n == a),
+        Some(a) => repos.iter().position(|(n, ..)| n == a),
         None if repos.len() == 1 => Some(0),
         None => None,
     };
-    let Some((name, id)) = at.map(|i| &repos[i]) else {
+    let Some((name, id, readable, exists)) = at.map(|i| &repos[i]) else {
         return Ok(None);
     };
+    if *exists && !*readable {
+        return Ok(Some(denied_code_line(name)));
+    }
     let rows = match id {
-        Some(id) => index_rows(c, &[*id]).await?,
+        Some(id) => index_rows(c, None, &[*id]).await?,
         None => HashMap::new(),
     };
     Ok(Some(code_line(name, id.and_then(|i| rows.get(&i)))))
@@ -250,20 +295,25 @@ impl Target {
     }
 
     fn index(&self) -> Value {
-        index_json(&self.scope.alias, self.row.as_ref())
+        if self.scope.denied {
+            denied_index_json(&self.scope.alias)
+        } else {
+            index_json(&self.scope.alias, self.row.as_ref())
+        }
     }
 }
 
+/// One repository of the pot, checked: the pot is the caller's, and its team may read the graph (else `NotFound`).
 async fn target(
-    state: &AppState,
+    c: &mut PgConnection,
     p: &crate::state::Principal,
     project: &str,
     repo: Option<&str>,
 ) -> Result<Target> {
-    let mut c = state.db.acquire().await?;
-    let scope = access::scope(&mut c, p, project, repo).await?;
+    let scope = access::scope(c, p, project, repo).await?;
+    scope.require_readable()?;
     let row = match scope.repo {
-        Some(id) => index_rows(&mut c, &[id]).await?.remove(&id),
+        Some(id) => index_rows(c, Some(p), &[id]).await?.remove(&id),
         None => None,
     };
     Ok(Target { scope, row })
@@ -508,7 +558,7 @@ fn empty_page() -> Value {
     paging::page_json(vec![], None)
 }
 
-async fn resolve_one(db: &PgPool, repo: Uuid, sel: &str) -> Result<Symbol> {
+async fn resolve_one(db: &mut PgConnection, repo: Uuid, sel: &str) -> Result<Symbol> {
     match query::resolve(db, repo, sel).await.map_err(qerr)? {
         Resolved::One(s) => Ok(s),
         Resolved::Many(c) => Err(Error::Invalid(format!("{sel:?} {}", ambiguous_text(&c)))),
@@ -533,7 +583,56 @@ fn embedder(cfg: &KgEmbed) -> Embedder {
     e
 }
 
+/// The query's vector for the active model, within [`crate::kg::REQUEST_EMBED_TIMEOUT`] and without retries: an
+/// endpoint that is down or slow costs a search its vector lane, never its answer. None without an endpoint, without
+/// an active model, or when the configured model is not the active one.
+async fn query_vector(
+    state: &AppState,
+    model: Option<&kg::model::Model>,
+    q: &str,
+) -> Option<Vec<f32>> {
+    let (cfg, m) = (state.config.kg.embed.as_ref()?, model?);
+    if !crate::kg::worker::matches_active(cfg, m) {
+        return None;
+    }
+    crate::kg::embed_query_fast(&embedder(cfg), q, "code_search").await
+}
+
 // ---- the tools -----------------------------------------------------------------------------------------------------
+
+/// The repositories a `code_search` looks at: the named one (refused when its graph belongs to another team), or up
+/// to ten of the pot's (a denied one is listed in `index` as `no_access` and not searched).
+async fn search_targets(
+    c: &mut PgConnection,
+    p: &crate::state::Principal,
+    project: &str,
+    repo: Option<&str>,
+) -> Result<Vec<Target>> {
+    let mut scopes = match repo.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(_) => {
+            let sc = access::scope(c, p, project, repo).await?;
+            sc.require_readable()?;
+            vec![sc]
+        }
+        None => access::scopes(c, p, project).await?,
+    };
+    if scopes.is_empty() {
+        return Err(Error::NotFound(format!(
+            "pot {} has no repositories: add one with add_repo",
+            project.trim().to_uppercase()
+        )));
+    }
+    scopes.truncate(SEARCH_REPOS);
+    let ids: Vec<Uuid> = scopes.iter().filter_map(|s| s.repo).collect();
+    let mut rows = index_rows(c, Some(p), &ids).await?;
+    Ok(scopes
+        .into_iter()
+        .map(|scope| {
+            let row = scope.repo.and_then(|id| rows.remove(&id));
+            Target { scope, row }
+        })
+        .collect())
+}
 
 /// `code_search`: hybrid search over one repository, or up to ten of the pot's.
 pub async fn search(
@@ -553,29 +652,21 @@ pub async fn search(
         return Err(Error::Invalid("query is empty".into()));
     }
     let db = &state.db;
-    let targets: Vec<Target> = {
+    // Is there anything to search? Only then is the query embedded, before the snapshot of the reads is taken (the
+    // embedding has a deadline of its own, and no read transaction should wait for it).
+    let first: Vec<Target> = {
         let mut c = db.acquire().await?;
-        let mut scopes = match repo.map(str::trim).filter(|r| !r.is_empty()) {
-            Some(_) => vec![access::scope(&mut c, p, project, repo).await?],
-            None => access::scopes(&mut c, p, project).await?,
-        };
-        if scopes.is_empty() {
-            return Err(Error::NotFound(format!(
-                "pot {} has no repositories: add one with add_repo",
-                project.trim().to_uppercase()
-            )));
-        }
-        scopes.truncate(SEARCH_REPOS);
-        let ids: Vec<Uuid> = scopes.iter().filter_map(|s| s.repo).collect();
-        let mut rows = index_rows(&mut c, &ids).await?;
-        scopes
-            .into_iter()
-            .map(|scope| {
-                let row = scope.repo.and_then(|id| rows.remove(&id));
-                Target { scope, row }
-            })
-            .collect()
+        search_targets(&mut c, p, project, repo).await?
     };
+    if !first.iter().any(Target::readable) {
+        let index: Vec<Value> = first.iter().map(Target::index).collect();
+        return Ok(json!({"index": index, "items": []}));
+    }
+    let model = kg::models::active(db).await.map_err(qerr)?;
+    let qvec = query_vector(state, model.as_ref(), q).await;
+    // every read below sees one commit of every repository
+    let mut tx = query::read_tx(db).await.map_err(qerr)?;
+    let targets = search_targets(&mut tx, p, project, repo).await?;
     let index: Vec<Value> = targets.iter().map(Target::index).collect();
     let readable: Vec<(Uuid, &str)> = targets
         .iter()
@@ -585,19 +676,6 @@ pub async fn search(
     if readable.is_empty() {
         return Ok(json!({"index": index, "items": []}));
     }
-    let model = kg::models::active(db).await.map_err(qerr)?;
-    let qvec = match (&state.config.kg.embed, &model) {
-        (Some(cfg), Some(_)) => match embedder(cfg).query(q).await {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!(
-                    "code_search: query embedding failed, searching text and names only: {e}"
-                );
-                None
-            }
-        },
-        _ => None,
-    };
     let mut args = SearchArgs::new(q);
     args.scope = scope;
     args.kind = kind
@@ -610,14 +688,14 @@ pub async fn search(
         .map(Into::into);
     args.limit = limit.unwrap_or(10).clamp(1, 50) as usize;
     let ids: Vec<Uuid> = readable.iter().map(|(id, _)| *id).collect();
-    let hits = query::search(
-        db,
+    let hits = Box::pin(query::search(
+        &mut tx,
         &ids,
         &args,
         qvec.as_deref(),
         model.as_ref(),
         state.config.kg.exact_max,
-    )
+    ))
     .await
     .map_err(qerr)?;
     let alias: HashMap<Uuid, &str> = readable.into_iter().collect();
@@ -627,7 +705,7 @@ pub async fn search(
         if expand && let Some(s) = &h.symbol {
             let rels = [Rel::Calls];
             for (key, dir) in [("callers", Dir::In), ("callees", Dir::Out)] {
-                let (hops, _) = query::neighbors(db, h.repo, s.id, dir, &rels, 1, 50)
+                let (hops, _) = query::neighbors(&mut tx, h.repo, s.id, dir, &rels, 1, 50)
                     .await
                     .map_err(qerr)?;
                 let syms: Vec<Symbol> = hops.into_iter().take(EXPAND).map(|h| h.symbol).collect();
@@ -650,12 +728,13 @@ pub async fn find(
     path: Option<&str>,
     page: &cratestack::CursorPageInput,
 ) -> Result<Value> {
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(empty_page());
     }
     let (rows, next) = query::find(
-        &state.db,
+        &mut tx,
         t.id()?,
         name,
         kind.map(str::trim).filter(|k| !k.is_empty()),
@@ -678,13 +757,16 @@ pub async fn get(
     repo: Option<&str>,
     symbol: &str,
 ) -> Result<Value> {
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(empty_detail(t.index()));
     }
     let id = t.id()?;
-    let s = resolve_one(&state.db, id, symbol).await?;
-    let d = query::symbol(&state.db, id, s.id).await.map_err(qerr)?;
+    let s = resolve_one(&mut tx, id, symbol).await?;
+    let d = query::symbol(&mut tx, id, s.id).await.map_err(qerr)?;
+    // the graph is read: free the connection before the memories (another pool connection) are
+    drop(tx);
     let memories = memory_links::code_memories(
         &state.db,
         t.scope.project,
@@ -708,14 +790,15 @@ pub async fn neighbors(
     page: &cratestack::CursorPageInput,
 ) -> Result<Value> {
     let (dir, rels) = (parse_dir(direction)?, parse_rels(rel)?);
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(empty_page());
     }
     let id = t.id()?;
-    let start = resolve_one(&state.db, id, symbol).await?;
+    let start = resolve_one(&mut tx, id, symbol).await?;
     let depth = depth.unwrap_or(1).clamp(1, 3) as u8;
-    let (hops, _capped) = query::neighbors(&state.db, id, start.id, dir, &rels, depth, WALK_CAP)
+    let (hops, _capped) = query::neighbors(&mut tx, id, start.id, dir, &rels, depth, WALK_CAP)
         .await
         .map_err(qerr)?;
     let (items, next) = offset_page(hops_json(&start, &hops), page)?;
@@ -735,23 +818,21 @@ pub async fn path(
     max_depth: Option<i64>,
 ) -> Result<Value> {
     let rels = parse_rels(rel)?;
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(
             json!({"found": false, "from": null, "hops": [], "explored": 0, "index": t.index()}),
         );
     }
     let id = t.id()?;
-    let (a, b) = (
-        resolve_one(&state.db, id, from).await?,
-        resolve_one(&state.db, id, to).await?,
-    );
+    let a = resolve_one(&mut tx, id, from).await?;
+    let b = resolve_one(&mut tx, id, to).await?;
     let depth = max_depth.unwrap_or(6).clamp(1, 12) as u8;
-    let (found, explored) = query::path(
-        &state.db, id, a.id, b.id, &rels, undirected, depth, PATH_CAP,
-    )
-    .await
-    .map_err(qerr)?;
+    let (found, explored) =
+        query::path(&mut tx, id, a.id, b.id, &rels, undirected, depth, PATH_CAP)
+            .await
+            .map_err(qerr)?;
     Ok(json!({
         "found": found.is_some(),
         "from": symbol_json(&a),
@@ -770,12 +851,13 @@ pub async fn outline(
     path: &str,
     page: &cratestack::CursorPageInput,
 ) -> Result<Value> {
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(empty_page());
     }
     let path = path.trim().trim_start_matches("./").trim_start_matches('/');
-    let (rows, next) = query::outline(&state.db, t.id()?, path, &kg_paging(page))
+    let (rows, next) = query::outline(&mut tx, t.id()?, path, &kg_paging(page))
         .await
         .map_err(qerr)?;
     Ok(paging::page_json(
@@ -792,7 +874,8 @@ pub async fn explain(
     repo: Option<&str>,
     target_: Option<&str>,
 ) -> Result<Value> {
-    let t = target(state, p, project, repo).await?;
+    let mut tx = query::read_tx(&state.db).await.map_err(qerr)?;
+    let t = target(&mut tx, p, project, repo).await?;
     if !t.readable() {
         return Ok(json!({
             "target": target_.map(str::trim).unwrap_or(""), "kind": "repo", "summary": null, "summary_source": null,
@@ -800,9 +883,10 @@ pub async fn explain(
             "children": [], "more_children": false, "docs": [], "symbol": null, "memories": [], "index": t.index(),
         }));
     }
-    let x = query::explain(&state.db, t.id()?, target_)
+    let x = query::explain(&mut tx, t.id()?, target_)
         .await
         .map_err(qerr)?;
+    drop(tx);
     let kind = match x.kind {
         ExplainKind::Repo => "repo",
         ExplainKind::Module => "module",
@@ -824,7 +908,8 @@ pub async fn explain(
     Ok(explain_json(&x, memories, symbol_memories, t.index()))
 }
 
-/// `list_repo_index`: the pot's repositories by alias.
+/// `list_repo_index`: the pot's repositories by alias. A repository whose graph belongs to another team shows
+/// state `no_access` and nothing else.
 pub async fn index_page(
     state: &AppState,
     p: &crate::state::Principal,
@@ -839,7 +924,7 @@ pub async fn index_page(
     scopes.retain(|s| after.as_deref().is_none_or(|a| s.alias.as_str() > a));
     scopes.truncate(pg.fetch() as usize);
     let ids: Vec<Uuid> = scopes.iter().filter_map(|s| s.repo).collect();
-    let rows = index_rows(&mut c, &ids).await?;
+    let rows = index_rows(&mut c, Some(p), &ids).await?;
     let urls: HashMap<String, String> =
         sqlx::query_as("select name, url from project_repos where project_id = $1")
             .bind(scopes.first().map(|s| s.project))
@@ -852,10 +937,12 @@ pub async fn index_page(
         .map(|s| {
             let row = s.repo.and_then(|id| rows.get(&id));
             let url = urls.get(&s.alias).map(String::as_str).unwrap_or("");
-            (
-                repo_index_json(&s.alias, row, url),
-                vec![Some(s.alias.clone())],
-            )
+            let v = if s.denied {
+                denied_repo_index_json(&s.alias, url)
+            } else {
+                repo_index_json(&s.alias, row, url)
+            };
+            (v, vec![Some(s.alias.clone())])
         })
         .collect();
     let (items, next) = paging::finish(rows, &pg);
@@ -874,13 +961,14 @@ pub async fn reindex(
     let mut tx = state.db.begin().await?;
     admin::owned_project(&mut tx, p, project).await?;
     let sc = access::scope(&mut tx, p, project, Some(repo)).await?;
+    sc.require_readable()?;
     let url: String =
         sqlx::query_scalar("select url from project_repos where project_id = $1 and name = $2")
             .bind(sc.project)
             .bind(&sc.alias)
             .fetch_one(&mut *tx)
             .await?;
-    enqueue::enqueue_request(
+    Box::pin(enqueue::enqueue_request(
         &mut tx,
         &enqueue::Request {
             norm_url: &sc.norm_url,
@@ -889,14 +977,15 @@ pub async fn reindex(
             reason: "manual",
             by: Some(p.id),
             full_rebuild: full,
+            team: None,
         },
-    )
+    ))
     .await?;
     let id: Uuid = sqlx::query_scalar("select id from kg_repos where norm_url = $1")
         .bind(&sc.norm_url)
         .fetch_one(&mut *tx)
         .await?;
-    let row = index_rows(&mut tx, &[id]).await?.remove(&id);
+    let row = index_rows(&mut tx, Some(p), &[id]).await?.remove(&id);
     tx.commit().await?;
     Ok(repo_index_json(&sc.alias, row.as_ref(), &url))
 }

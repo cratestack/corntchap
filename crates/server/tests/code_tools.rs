@@ -35,6 +35,8 @@ fn embed_at(url: &str) -> KgEmbed {
 
 struct World {
     app: TestApp,
+    /// The instance's super-admin (octo).
+    root: String,
     /// Owner of team acme and its pots PAY (the fixture) and SHOP (no repository).
     alice: String,
     /// A chef of acme: sees the pots, manages nothing.
@@ -108,6 +110,7 @@ async fn world_with(tweak: impl FnOnce(&mut corntchap::state::Config)) -> World 
     .await;
     World {
         app,
+        root,
         alice,
         carol,
         bob,
@@ -242,6 +245,213 @@ async fn a_pot_reads_only_the_repositories_it_has() {
         .on_pot("SHOP", &w.alice, "code_search", json!({"query": "area"}))
         .await;
     assert_eq!(r["isError"], true, "SHOP has no repository: {r}");
+}
+
+/// A repository is indexed once for the instance, but a private one's graph is read only by the team of the first
+/// pot that added it: another team that adds the same url is told it belongs to another team, whichever tool asks,
+/// until the repository is public or a super-admin shares it.
+#[tokio::test]
+async fn a_private_graph_is_readable_by_its_team_only() {
+    let mock = MockEmbed::start().await;
+    let url = mock.base_url.clone();
+    let w = world_with(move |c| c.kg.embed = Some(embed_at(&url))).await;
+    w.index_fixture(&mock).await;
+    // beta's pot adds the same repository: the graph exists and is ready, but it is acme's
+    tool(
+        &w.app,
+        &w.bob,
+        "add_repo",
+        json!({"project": "OTH", "url": FIXTURE_URL}),
+    )
+    .await;
+    let read = |q: &'static str| json!({"project": "OTH", "repo": "fixture", "query": q});
+    for (name, args) in [
+        ("code_search", read("area")),
+        ("find_symbol", json!({"project": "OTH", "name": "area"})),
+        ("get_symbol", json!({"project": "OTH", "symbol": "area"})),
+        (
+            "code_neighbors",
+            json!({"project": "OTH", "symbol": "area"}),
+        ),
+        (
+            "file_outline",
+            json!({"project": "OTH", "path": "src/lib.rs"}),
+        ),
+        ("explain_code", json!({"project": "OTH"})),
+        ("reindex_repo", json!({"project": "OTH", "repo": "fixture"})),
+    ] {
+        let e = w.err(&w.bob, name, args).await;
+        assert!(e.contains("belongs to another team"), "{name}: {e}");
+    }
+    // searching the whole pot is not an error: the index says why nothing is found
+    let r = tool(
+        &w.app,
+        &w.bob,
+        "code_search",
+        json!({"project": "OTH", "query": "area"}),
+    )
+    .await;
+    assert_eq!(r["items"], json!([]), "{r}");
+    assert_eq!(r["index"][0]["state"], "no_access", "{r}");
+    let l = tool(&w.app, &w.bob, "list_repo_index", json!({"project": "OTH"})).await;
+    let i = &l["items"][0];
+    assert_eq!(
+        (i["state"].as_str(), i["error_reason"].as_str()),
+        (Some("no_access"), Some("no_access")),
+        "{l}"
+    );
+    assert_eq!(i["symbols"], 0);
+    assert!(i["sha"].is_null());
+    // the pot listing shows the same
+    let pots = tool(&w.app, &w.bob, "list_projects", json!({})).await;
+    let oth = pots["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "OTH")
+        .unwrap();
+    assert_eq!(oth["repos"][0]["index"]["state"], "no_access", "{pots}");
+    // acme reads it, and sees one pot sharing it (beta's is not visible to it)
+    let r = tool(
+        &w.app,
+        &w.alice,
+        "code_search",
+        json!({"project": "PAY", "query": "area"}),
+    )
+    .await;
+    assert!(!r["items"].as_array().unwrap().is_empty(), "{r}");
+    let l = tool(
+        &w.app,
+        &w.alice,
+        "list_repo_index",
+        json!({"project": "PAY"}),
+    )
+    .await;
+    assert_eq!(l["items"][0]["shared_pots"], 1, "{l}");
+    // a link into the denied graph is not an oracle for its symbols
+    let nope = json!({"project": "OTH", "key": "k", "title": "K", "body": "x", "about": "symbol:fixture:no_such_symbol"});
+    tool(&w.app, &w.bob, "remember", nope).await;
+    let nope = json!({"project": "PAY", "key": "k", "title": "K", "body": "x", "about": "symbol:fixture:no_such_symbol"});
+    let e = w.err(&w.alice, "remember", nope).await;
+    assert!(e.contains("no symbol"), "{e}");
+}
+
+#[tokio::test]
+async fn a_public_graph_is_readable_by_every_pot_that_has_it() {
+    let mock = MockEmbed::start().await;
+    let url = mock.base_url.clone();
+    let w = world_with(move |c| c.kg.embed = Some(embed_at(&url))).await;
+    w.index_fixture(&mock).await;
+    tool(
+        &w.app,
+        &w.bob,
+        "add_repo",
+        json!({"project": "OTH", "url": FIXTURE_URL}),
+    )
+    .await;
+    let q = json!({"project": "OTH", "query": "area"});
+    assert!(
+        w.err(
+            &w.bob,
+            "code_search",
+            json!({"project": "OTH", "repo": "fixture", "query": "area"})
+        )
+        .await
+        .contains("another team")
+    );
+    // the index job's anonymous lookup said private:false
+    sqlx::query("update kg_repos set public = true")
+        .execute(&w.app.state.db)
+        .await
+        .unwrap();
+    let r = tool(&w.app, &w.bob, "code_search", q).await;
+    assert!(!r["items"].as_array().unwrap().is_empty(), "{r}");
+    let l = tool(&w.app, &w.bob, "list_repo_index", json!({"project": "OTH"})).await;
+    assert_eq!(l["items"][0]["state"], "ready", "{l}");
+    // and private again: denied again
+    sqlx::query("update kg_repos set public = false")
+        .execute(&w.app.state.db)
+        .await
+        .unwrap();
+    assert!(
+        w.err(
+            &w.bob,
+            "get_symbol",
+            json!({"project": "OTH", "symbol": "area"})
+        )
+        .await
+        .contains("another team")
+    );
+}
+
+#[tokio::test]
+async fn a_super_admin_shares_a_graph_with_another_team() {
+    let mock = MockEmbed::start().await;
+    let url = mock.base_url.clone();
+    let w = world_with(move |c| c.kg.embed = Some(embed_at(&url))).await;
+    w.index_fixture(&mock).await;
+    tool(
+        &w.app,
+        &w.bob,
+        "add_repo",
+        json!({"project": "OTH", "url": FIXTURE_URL}),
+    )
+    .await;
+    let share = json!({"repo_url": FIXTURE_URL, "team": "beta"});
+    // only a super-admin shares
+    for tok in [&w.bob, &w.alice] {
+        let e = w.err(tok, "share_repo_index", share.clone()).await;
+        assert!(e.contains("super-admin"), "{e}");
+    }
+    let e = w
+        .err(
+            &w.root,
+            "share_repo_index",
+            json!({"repo_url": "https://github.com/acme/nothing", "team": "beta"}),
+        )
+        .await;
+    assert!(e.contains("no code graph"), "{e}");
+    let e = w
+        .err(
+            &w.root,
+            "share_repo_index",
+            json!({"repo_url": FIXTURE_URL, "team": "nobody"}),
+        )
+        .await;
+    assert!(e.contains("not found"), "{e}");
+    let r = tool(&w.app, &w.root, "share_repo_index", share.clone()).await;
+    assert_eq!(r["added"], true, "{r}");
+    assert_eq!(r["teams"], json!(["acme", "beta"]), "{r}");
+    // idempotent
+    let again = tool(&w.app, &w.root, "share_repo_index", share).await;
+    assert_eq!(again["added"], false);
+    let r = tool(
+        &w.app,
+        &w.bob,
+        "code_search",
+        json!({"project": "OTH", "query": "area"}),
+    )
+    .await;
+    assert!(!r["items"].as_array().unwrap().is_empty(), "{r}");
+    let sym = tool(
+        &w.app,
+        &w.bob,
+        "get_symbol",
+        json!({"project": "OTH", "symbol": "area"}),
+    )
+    .await;
+    assert_eq!(sym["symbol"]["name"], "area", "{sym}");
+    let l = tool(
+        &w.app,
+        &w.alice,
+        "list_repo_index",
+        json!({"project": "PAY"}),
+    )
+    .await;
+    assert_eq!(
+        l["items"][0]["shared_pots"], 1,
+        "alice cannot see beta's pot: {l}"
+    );
 }
 
 #[tokio::test]
@@ -828,6 +1038,18 @@ async fn every_code_tool_has_a_valid_schema() {
         assert!(t["outputSchema"].is_object(), "{name} has no output schema");
         assert!(t["description"].as_str().unwrap().len() > 40, "{name}");
     }
+    // the sharing tool is for super-admins and names a repository and a team, not a pot
+    let share = tools
+        .iter()
+        .find(|t| t["name"] == "share_repo_index")
+        .expect("share_repo_index is listed");
+    for arg in ["repo_url", "team"] {
+        assert!(
+            share["inputSchema"]["properties"].get(arg).is_some(),
+            "{arg}"
+        );
+    }
+    assert!(share["outputSchema"].is_object());
     // the paged ones take `page`, the others do not
     for (name, paged) in [
         ("find_symbol", true),

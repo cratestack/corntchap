@@ -153,12 +153,17 @@ pub async fn apply(
     sqlx::query("set local statement_timeout = '15min'")
         .execute(&mut *tx)
         .await?;
-    let locked: Option<(Uuid,)> =
-        sqlx::query_as("select id from kg_repos where id = $1 for update")
-            .bind(repo)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if locked.is_none() {
+    // One writer per repository for the whole apply, without a row lock: webhooks, `add_repo` and the poll keep
+    // reading and upserting `kg_repos` while a long apply runs (the advisory lock is released at commit).
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('kg:apply:' || $1::text, 0))")
+        .bind(repo)
+        .execute(&mut *tx)
+        .await?;
+    let exists: Option<(Uuid,)> = sqlx::query_as("select id from kg_repos where id = $1")
+        .bind(repo)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if exists.is_none() {
         bail!("repository {repo} does not exist");
     }
     let changed_set: HashSet<&str> = changed.changed.iter().map(String::as_str).collect();
@@ -447,7 +452,8 @@ pub async fn apply(
     let stats = serde_json::Value::Object(stats);
 
     sqlx::query(
-        "update kg_repos set indexed_sha = $2, indexed_at = now(), stats = $3, state = 'ready', error = null where id = $1",
+        "update kg_repos set indexed_sha = $2, indexed_at = now(), stats = $3, error = null,
+                state = case when state = 'orphaned' then 'orphaned' else 'ready' end where id = $1",
     )
     .bind(repo)
     .bind(&s.sha)

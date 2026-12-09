@@ -56,6 +56,17 @@ pub async fn ensure(db: &PgPool, name: &str, dims: i32) -> Result<Model> {
     Ok(m)
 }
 
+/// Drops the HNSW index of a model that is no longer active (after its vectors were replaced).
+pub async fn drop_index(db: &PgPool, model: i16) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "drop index concurrently if exists {}",
+        index_name(model)
+    )))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub async fn active(db: &PgPool) -> Result<Option<Model>> {
     Ok(
         sqlx::query_as("select id, name, dims from kg_models where active")

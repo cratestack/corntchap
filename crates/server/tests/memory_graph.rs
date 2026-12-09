@@ -1238,7 +1238,7 @@ async fn recall_is_hybrid_with_an_embedding_endpoint() {
     assert_eq!(keys(&r)[0], "retries", "both lanes agree: first");
     assert!(hit["rank"].as_f64().unwrap() > 0.0);
 
-    // a changed memory is dirty until it is embedded again (before the next recall of its pot)
+    // a changed memory is dirty until the leader's scheduled embedding runs (a recall never embeds)
     sqlx::query(
         "update memories set title = 'Retry rules', revision = revision + 1 where key = 'retries'",
     )
@@ -1253,6 +1253,16 @@ async fn recall_is_hybrid_with_an_embedding_endpoint() {
     w.recall(json!({"project": "PAY", "query": "anything"}))
         .await;
     assert_eq!(
+        w.count("select count(*) from memories where embedded_at < updated_at")
+            .await,
+        1,
+        "a recall does not wait for the embedding endpoint"
+    );
+    assert_eq!(
+        corntchap::memory_links::embed_pending(&w.app.state.db, &w.app.state.config.kg).await,
+        1
+    );
+    assert_eq!(
         w.count(
             "select count(*) from memories where embedded_at < updated_at or embedded_at is null"
         )
@@ -1265,7 +1275,7 @@ async fn recall_is_hybrid_with_an_embedding_endpoint() {
             .await,
         1
     );
-    // dirty again: the next recall embeds them and still finds the memory by its words
+    // dirty again: until the scheduled embedding runs the memory is still found by its words
     sqlx::query("update memories set embedded_at = null")
         .execute(&w.app.state.db)
         .await

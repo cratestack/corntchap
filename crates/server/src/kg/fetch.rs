@@ -56,6 +56,36 @@ fn same_origin(a: &url::Url, b: &url::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Seconds to wait when an answer is GitHub's rate limit: a 403 or 429 with `retry-after`, or with
+/// `x-ratelimit-remaining: 0` (then until `x-ratelimit-reset`, an epoch second; a minute when it is missing).
+/// None: this is not a rate limit (a 403 for lack of access).
+pub fn rate_limited(
+    status: reqwest::StatusCode,
+    h: &reqwest::header::HeaderMap,
+    now: i64,
+) -> Option<i64> {
+    if !matches!(status.as_u16(), 403 | 429) {
+        return None;
+    }
+    let num = |k: &str| {
+        h.get(k)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    };
+    if let Some(s) = num("retry-after") {
+        return Some(s.clamp(1, 3600));
+    }
+    if num("x-ratelimit-remaining") == Some(0) {
+        return Some(
+            num("x-ratelimit-reset")
+                .map(|r| r - now)
+                .unwrap_or(60)
+                .clamp(1, 3600),
+        );
+    }
+    None
+}
+
 /// Where a repository is read from on its forge.
 #[derive(Clone, Debug)]
 pub struct Remote {
@@ -66,6 +96,12 @@ pub struct Remote {
     pub api: String,
     /// The installation token; None reads a public repository anonymously.
     pub token: Option<String>,
+}
+
+/// A reqwest error as text without its URL: codeload's redirect carries a token in the URL, and the error text
+/// ends up in `kg_repos.error`, `kg_jobs.error`, events and logs.
+fn redact(e: reqwest::Error) -> String {
+    e.without_url().to_string()
 }
 
 fn http() -> reqwest::Client {
@@ -136,16 +172,52 @@ impl Remote {
         r
     }
 
-    fn check(&self, status: reqwest::StatusCode) -> Result<(), Failure> {
+    /// The failure of an unsuccessful answer. A 403 or 429 that is GitHub's rate limit (`x-ratelimit-remaining: 0`
+    /// or a `retry-after`) is transient, not `no_access`: it is retried after the wait GitHub names.
+    fn check(&self, resp: &reqwest::Response) -> Result<(), Failure> {
+        let status = resp.status();
         if status.is_success() {
-            Ok(())
-        } else if matches!(status.as_u16(), 401 | 403 | 404) {
+            return Ok(());
+        }
+        if let Some(wait) = rate_limited(status, resp.headers(), chrono::Utc::now().timestamp()) {
+            return Err(Failure::new(
+                Reason::Fetch,
+                format!(
+                    "GitHub's rate limit for {} is used up (answered {status}); trying again in about {wait} s",
+                    self.full_name
+                ),
+            )
+            .retry_in(wait));
+        }
+        if matches!(status.as_u16(), 401 | 403 | 404) {
             Err(self.no_access(status))
         } else {
             Err(Failure::new(
                 Reason::Fetch,
                 format!("GitHub answered {status} for {}", self.full_name),
             ))
+        }
+    }
+
+    /// Whether anybody can read the repository: an anonymous `GET /repos/{owner}/{repo}` that answers 200 with
+    /// `private: false`. None when the answer settles nothing (rate limited, unreachable): the caller keeps what it knew.
+    pub async fn is_public(&self) -> Option<bool> {
+        let url = format!("{}/repos/{}", self.api, self.full_name);
+        let resp = http()
+            .get(&url)
+            .header("accept", "application/vnd.github+json")
+            .header("x-github-api-version", "2022-11-28")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .ok()?;
+        match resp.status().as_u16() {
+            200 => {
+                let v: serde_json::Value = resp.json().await.ok()?;
+                Some(v["private"] == serde_json::Value::Bool(false))
+            }
+            401 | 404 => Some(false),
+            _ => None,
         }
     }
 
@@ -158,11 +230,17 @@ impl Remote {
             .send()
             .await
             .map_err(|e| {
-                Failure::new(Reason::Fetch, format!("could not reach {}: {e}", self.api))
+                Failure::new(
+                    Reason::Fetch,
+                    format!("could not reach {}: {}", self.api, redact(e)),
+                )
             })?;
-        self.check(resp.status())?;
+        self.check(&resp)?;
         let v: serde_json::Value = resp.json().await.map_err(|e| {
-            Failure::new(Reason::Fetch, format!("unreadable repository answer: {e}"))
+            Failure::new(
+                Reason::Fetch,
+                format!("unreadable repository answer: {}", redact(e)),
+            )
         })?;
         v["default_branch"]
             .as_str()
@@ -189,13 +267,18 @@ impl Remote {
             .send()
             .await
             .map_err(|e| {
-                Failure::new(Reason::Fetch, format!("could not reach {}: {e}", self.api))
+                Failure::new(
+                    Reason::Fetch,
+                    format!("could not reach {}: {}", self.api, redact(e)),
+                )
             })?;
-        self.check(resp.status())?;
-        let sha = resp
-            .text()
-            .await
-            .map_err(|e| Failure::new(Reason::Fetch, format!("unreadable commit answer: {e}")))?;
+        self.check(&resp)?;
+        let sha = resp.text().await.map_err(|e| {
+            Failure::new(
+                Reason::Fetch,
+                format!("unreadable commit answer: {}", redact(e)),
+            )
+        })?;
         let sha = sha.trim().to_string();
         if sha.is_empty() {
             return Err(Failure::new(
@@ -228,7 +311,11 @@ impl Remote {
             let got = r.send().await.map_err(|e| {
                 Failure::new(
                     Reason::Fetch,
-                    format!("could not reach {}: {e}", url.host_str().unwrap_or("")),
+                    format!(
+                        "could not reach {}: {}",
+                        url.host_str().unwrap_or(""),
+                        redact(e)
+                    ),
                 )
             })?;
             if got.status().is_redirection() {
@@ -255,7 +342,7 @@ impl Remote {
                 "too many redirects fetching the archive",
             ));
         };
-        self.check(resp.status())?;
+        self.check(&resp)?;
         if resp.content_length().is_some_and(|n| n > max_bytes) {
             return Err(too_large(max_bytes));
         }
@@ -265,7 +352,10 @@ impl Remote {
         let mut written = 0u64;
         loop {
             let chunk = resp.chunk().await.map_err(|e| {
-                Failure::new(Reason::Fetch, format!("the archive download broke: {e}"))
+                Failure::new(
+                    Reason::Fetch,
+                    format!("the archive download broke: {}", redact(e)),
+                )
             })?;
             let Some(chunk) = chunk else { break };
             written += chunk.len() as u64;
@@ -538,6 +628,165 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.reason, Reason::TooLarge);
         assert!(!dest.exists(), "a partial archive is removed");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn a_rate_limit_is_not_a_lack_of_access() {
+        use reqwest::StatusCode as S;
+        // retry-after wins, on 403 and 429
+        assert_eq!(
+            rate_limited(S::FORBIDDEN, &headers(&[("retry-after", "42")]), 1000),
+            Some(42)
+        );
+        assert_eq!(
+            rate_limited(
+                S::TOO_MANY_REQUESTS,
+                &headers(&[("retry-after", "7")]),
+                1000
+            ),
+            Some(7)
+        );
+        // an used-up quota waits for its reset
+        let h = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1090"),
+        ]);
+        assert_eq!(rate_limited(S::FORBIDDEN, &h, 1000), Some(90));
+        assert_eq!(
+            rate_limited(
+                S::TOO_MANY_REQUESTS,
+                &headers(&[("x-ratelimit-remaining", "0")]),
+                1000
+            ),
+            Some(60)
+        );
+        // a 403 with quota left, or without any hint, is a refusal; other statuses never are
+        assert_eq!(
+            rate_limited(
+                S::FORBIDDEN,
+                &headers(&[("x-ratelimit-remaining", "12")]),
+                1000
+            ),
+            None
+        );
+        assert_eq!(rate_limited(S::FORBIDDEN, &headers(&[]), 1000), None);
+        assert_eq!(
+            rate_limited(S::NOT_FOUND, &headers(&[("retry-after", "5")]), 1000),
+            None
+        );
+    }
+
+    /// A stand-in API answering `status` with `headers` to everything, and a repo document for `/repos/acme/api`.
+    async fn api_answering(
+        status: u16,
+        hdrs: Vec<(&'static str, &'static str)>,
+        body: &'static str,
+    ) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let router = Router::new().fallback(get(move || {
+            let hdrs = hdrs.clone();
+            async move {
+                let mut hm = HeaderMap::new();
+                for (k, v) in hdrs {
+                    hm.insert(k, v.parse().unwrap());
+                }
+                (StatusCode::from_u16(status).unwrap(), hm, body)
+            }
+        }));
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_download_is_retried_later_not_no_access() {
+        let dir = std::env::temp_dir().join(format!("kg-fetch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("a.tgz");
+        let api = api_answering(403, vec![("x-ratelimit-remaining", "0")], "rate limited").await;
+        let e = remote_at(&api, Some("tok"))
+            .download("abc", &dest, 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason, Reason::Fetch, "{e}");
+        assert!(e.retry_in.is_some_and(|s| (1..=3600).contains(&s)), "{e:?}");
+        let api = api_answering(403, vec![("retry-after", "30")], "slow down").await;
+        let e = remote_at(&api, None).default_branch().await.unwrap_err();
+        assert_eq!((e.reason, e.retry_in), (Reason::Fetch, Some(30)));
+        // a plain 403 is still a lack of access
+        let api = api_answering(403, vec![], "no").await;
+        let e = remote_at(&api, None).default_branch().await.unwrap_err();
+        assert_eq!(e.reason, Reason::NoAccess);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_public_lookup_is_anonymous_and_settles_only_what_it_can() {
+        let public = api_answering(
+            200,
+            vec![],
+            r#"{"private": false, "default_branch": "main"}"#,
+        )
+        .await;
+        assert_eq!(
+            remote_at(&public, Some("tok")).is_public().await,
+            Some(true)
+        );
+        let private = api_answering(200, vec![], r#"{"private": true}"#).await;
+        assert_eq!(remote_at(&private, None).is_public().await, Some(false));
+        let hidden = api_answering(404, vec![], "{}").await;
+        assert_eq!(
+            remote_at(&hidden, Some("tok")).is_public().await,
+            Some(false)
+        );
+        // rate limited or broken: nothing is learned, the caller keeps what it knew
+        let limited = api_answering(403, vec![("x-ratelimit-remaining", "0")], "{}").await;
+        assert_eq!(remote_at(&limited, None).is_public().await, None);
+        let broken = api_answering(500, vec![], "{}").await;
+        assert_eq!(remote_at(&broken, None).is_public().await, None);
+    }
+
+    #[tokio::test]
+    async fn an_error_never_carries_the_redirect_url_with_its_token() {
+        // the API redirects to a codeload-like address with a token in the query; nothing listens there
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = format!(
+            "http://{}/blob?token=SECRET-TOKEN",
+            dead.local_addr().unwrap()
+        );
+        drop(dead);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        let router = Router::new().fallback(get(move || {
+            let to = to.clone();
+            async move {
+                let mut hm = HeaderMap::new();
+                hm.insert("location", to.parse().unwrap());
+                (StatusCode::FOUND, hm)
+            }
+        }));
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let dir = std::env::temp_dir().join(format!("kg-fetch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = remote_at(&api, Some("tok"))
+            .download("abc", &dir.join("a.tgz"), 1024)
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason, Reason::Fetch);
+        assert!(!e.why.contains("SECRET-TOKEN"), "{}", e.why);
+        assert!(!e.why.contains("token="), "{}", e.why);
         std::fs::remove_dir_all(dir).ok();
     }
 

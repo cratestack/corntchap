@@ -28,31 +28,24 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: { name: corntchap-db-app, key: uri }
-            - name: PUBLIC_URL
-              value: https://corntchap.example.com   # CHANGE-ME: same as the server
-            - name: OIDC_ISSUER
-              value: https://keycloak.example.com/realms/corntchap   # CHANGE-ME: same as the server
-            - name: OIDC_CLIENT_ID
-              valueFrom:
-                secretKeyRef: { name: corntchap-oidc, key: client-id }
-            - name: OIDC_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef: { name: corntchap-oidc, key: client-secret }
             - name: KG_WORK_DIR
               value: /work
             - name: KG_WORKER_CONCURRENCY
               value: "1"
             - name: KG_MAX_ARCHIVE_MB
               value: "512"
+            - name: KG_MAX_UNPACKED_MB
+              value: "2048"
             - name: KG_MAX_FILES
               value: "50000"
             - name: KG_INDEX_TIMEOUT_MIN
               value: "30"
-            - name: KG_POLL_MINUTES
-              value: "30"
-            - name: KG_ORPHAN_DAYS
-              value: "7"
+            # The worker reads only what indexing needs: the database (which holds the forge connections) and the
+            # KG_* settings above. KG_POLL_MINUTES, KG_ORPHAN_DAYS and KG_EXACT_MAX belong to the server (the leader polls
+            # and purges; searches run there), PUBLIC_URL and OIDC_* to nobody here.
             # Embeddings (optional): uncomment with embeddings.yaml in kustomization.yaml. Unset = no vector lane.
+            # KG_EMBED_MODEL and KG_EMBED_DIMS must be the SAME on the server and here (the model is required with the
+            # URL); a process whose model is not the active one refuses to start (`corntchap kg-reembed` switches).
             # - name: KG_EMBED_URL
             #   value: http://tei/v1
             # - name: KG_EMBED_MODEL

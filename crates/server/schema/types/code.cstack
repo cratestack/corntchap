@@ -10,7 +10,7 @@ type CodeIndex {
   sha String?
   /// RFC 3339.
   indexed_at String?
-  /// queued (not indexed yet, or waiting), indexing, ready, failed.
+  /// queued (not indexed yet, or waiting), indexing, ready, failed, or no_access (the graph belongs to another team).
   state String
   /// A newer commit is queued or being indexed.
   stale Boolean
@@ -190,7 +190,7 @@ type RepoIndexView {
   url String
   /// The branch indexed.
   branch String?
-  /// queued, indexing, ready, failed.
+  /// queued, indexing, ready, failed, or no_access (a private repository whose graph belongs to another team).
   state String
   /// The indexed commit.
   sha String?
@@ -204,10 +204,24 @@ type RepoIndexView {
   languages LanguageCount[]
   /// Why the last index failed.
   error String?
-  /// no_access, unsupported_host, too_large, too_many_files, fetch, parse_timeout or db.
+  /// no_access, unsupported_host, too_large, too_many_files, fetch, parse_timeout, gave_up or db.
   error_reason String?
   /// The commit waiting to be indexed.
   queued_sha String?
-  /// How many pots have this repository (the graph is shared).
+  /// How many of the pots you can see have this repository (the graph is shared).
   shared_pots Int
+}
+
+/// Who may read a repository's code graph after a share.
+type RepoShareView {
+  /// The repository (host/owner/name).
+  repo String
+  /// The team that was given access.
+  team String
+  /// false: the team could read the graph already.
+  added Boolean
+  /// The repository is public: every pot that has it may read it, shared or not.
+  public Boolean
+  /// Every team that may read the graph (a public repository needs none).
+  teams String[]
 }

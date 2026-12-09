@@ -31,7 +31,9 @@ pub struct Config {
     pub kg: KgConfig,
 }
 
-/// Who runs the indexing loop of the server process (`KG_WORKER`).
+/// Who runs the indexing loop of the server process (`KG_WORKER`). `Inline` is the default so a one-binary install
+/// still indexes; a large install (big monorepos, many pots) should run `corntchap kg-worker` separately and set
+/// `KG_WORKER=off` on the server, so extraction can never starve the API process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KgWorkerMode {
     /// `serve` runs the worker loop in-process (default: a one-binary install still indexes).
@@ -61,6 +63,8 @@ pub struct KgConfig {
     /// Where archives are downloaded (`KG_WORK_DIR`); the OS temp dir when unset.
     pub work_dir: Option<std::path::PathBuf>,
     pub max_archive_mb: u64,
+    /// Most megabytes an archive may unpack to, all entries counted (`KG_MAX_UNPACKED_MB`).
+    pub max_unpacked_mb: u64,
     pub max_files: usize,
     pub index_timeout_min: u64,
     pub ignore_globs: Vec<String>,
@@ -82,6 +86,7 @@ impl Default for KgConfig {
             concurrency: 1,
             work_dir: None,
             max_archive_mb: 512,
+            max_unpacked_mb: 2048,
             max_files: 50_000,
             index_timeout_min: 30,
             ignore_globs: vec![],
@@ -129,6 +134,7 @@ impl KgConfig {
         c.concurrency = num(env("KG_WORKER_CONCURRENCY"), c.concurrency).max(1);
         c.work_dir = env("KG_WORK_DIR").map(Into::into);
         c.max_archive_mb = num(env("KG_MAX_ARCHIVE_MB"), c.max_archive_mb).max(1);
+        c.max_unpacked_mb = num(env("KG_MAX_UNPACKED_MB"), c.max_unpacked_mb).max(1);
         c.max_files = num(env("KG_MAX_FILES"), c.max_files).max(1);
         c.index_timeout_min = num(env("KG_INDEX_TIMEOUT_MIN"), c.index_timeout_min).max(1);
         c.ignore_globs = env("KG_IGNORE_GLOBS")
@@ -493,6 +499,7 @@ mod kg_config_tests {
             (c.poll_minutes, c.orphan_days, c.exact_max),
             (30, 7, 50_000)
         );
+        assert_eq!(c.max_unpacked_mb, 2048);
         assert!(!c.extract_pdfs && c.embed.is_none() && c.local_repos.is_empty());
     }
 
@@ -502,6 +509,7 @@ mod kg_config_tests {
             ("KG_WORKER", "off"),
             ("KG_WORKER_CONCURRENCY", "3"),
             ("KG_MAX_FILES", "many"),
+            ("KG_MAX_UNPACKED_MB", "4096"),
             ("KG_POLL_MINUTES", "5"),
             ("KG_ORPHAN_DAYS", "1"),
             ("KG_EXTRACT_PDFS", "true"),
@@ -510,6 +518,7 @@ mod kg_config_tests {
         ])
         .unwrap();
         assert_eq!(c.worker, KgWorkerMode::Off);
+        assert_eq!(c.max_unpacked_mb, 4096);
         assert_eq!(
             (c.concurrency, c.max_files, c.poll_minutes, c.orphan_days),
             (3, 50_000, 5, 1)

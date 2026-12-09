@@ -29,6 +29,8 @@ export const STATES: Record<string, RepoIndexView> = {
   readyShared: { ...base, shared_pots: 3, indexed_at: AGO(80) },
   noVectors: { ...base, embedded: 0 },
   failedNoAccess: { ...base, state: "failed", error_reason: "no_access", error: "404 Not Found from codeload.github.com/acme/backend/tar.gz/main", sha: null, indexed_at: null, files: 0, symbols: 0, chunks: 0, embedded: 0, languages: [] },
+  anotherTeam: { ...base, state: "no_access", sha: null, indexed_at: null, branch: null, files: 0, symbols: 0, chunks: 0, embedded: 0, languages: [], error_reason: "no_access", error: "this repository's graph belongs to another team" },
+  failedGaveUp: { ...base, state: "failed", error_reason: "gave_up", error: "gave up after 8 attempts; the last failure was fetch: GitHub answered 502" },
   failedTooLarge: { ...base, state: "failed", error_reason: "too_large", error: "archive is 612 MB, the limit is 512 MB" },
 };
 

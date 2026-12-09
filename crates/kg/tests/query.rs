@@ -171,9 +171,16 @@ fn unit(i: usize) -> Vec<f32> {
 async fn exact_name_ranks_first_and_text_works_without_a_model() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
-    let hits = query::search(&db, &[repo], &args("alpha"), None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &args("alpha"),
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     assert!(hits.len() >= 3, "{hits:?}");
     assert_eq!(sym_name(&hits[0]), Some("alpha"));
     assert!(hits[0].matched.contains(&Lane::Name));
@@ -195,18 +202,32 @@ async fn exact_name_ranks_first_and_text_works_without_a_model() {
 async fn fuzzy_names_filters_and_limits() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
-    let hits = query::search(&db, &[repo], &args("alpa"), None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &args("alpa"),
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     assert_eq!(sym_name(&hits[0]), Some("alpha"), "trigram: {hits:?}");
     assert_eq!(hits[0].matched, vec![Lane::Name]);
 
     // docs only: the README section, with its heading
     let mut a = args("install cargo");
     a.scope = Scope::Docs;
-    let hits = query::search(&db, &[repo], &a, None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &a,
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].kind, HitKind::Section);
     assert_eq!(
@@ -216,54 +237,103 @@ async fn fuzzy_names_filters_and_limits() {
     assert_eq!(hits[0].path.as_deref(), Some("README.md"));
     a.scope = Scope::Code;
     assert!(
-        query::search(&db, &[repo], &a, None, None, 1000)
-            .await
-            .unwrap()
-            .is_empty()
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &a,
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 
     // path prefix and kind
     let mut a = args("alpha");
     a.path = Some("b.rs".into());
     assert!(
-        query::search(&db, &[repo], &a, None, None, 1000)
-            .await
-            .unwrap()
-            .is_empty()
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &a,
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     a.path = Some("a.rs".into());
-    let hits = query::search(&db, &[repo], &a, None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &a,
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     assert!(hits.iter().all(|h| h.path.as_deref() == Some("a.rs")));
     a.kind = Some("struct".into());
     assert!(
-        query::search(&db, &[repo], &a, None, None, 1000)
-            .await
-            .unwrap()
-            .is_empty()
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &a,
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 
     let mut a = args("alpha");
     a.limit = 1;
     assert_eq!(
-        query::search(&db, &[repo], &a, None, None, 1000)
-            .await
-            .unwrap()
-            .len(),
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &a,
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .len(),
         1
     );
     assert!(
-        query::search(&db, &[repo], &args("  "), None, None, 1000)
-            .await
-            .unwrap()
-            .is_empty()
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &args("  "),
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(
-        query::search(&db, &[], &args("alpha"), None, None, 1000)
-            .await
-            .unwrap()
-            .is_empty()
+        query::search(
+            &mut db.acquire().await.unwrap(),
+            &[],
+            &args("alpha"),
+            None,
+            None,
+            1000
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 }
 
@@ -273,9 +343,16 @@ async fn fusion_across_repositories() {
     let s = fixture("s1", "mock");
     let r1 = load(&db, "github.com/acme/api", &s, None).await;
     let r2 = load(&db, "github.com/acme/web", &s, None).await;
-    let hits = query::search(&db, &[r1, r2], &args("alpha"), None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[r1, r2],
+        &args("alpha"),
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     let exact: Vec<&Hit> = hits
         .iter()
         .filter(|h| sym_name(h) == Some("alpha"))
@@ -285,9 +362,16 @@ async fn fusion_across_repositories() {
     assert_eq!(sym_name(&hits[0]), Some("alpha"));
     assert_eq!(sym_name(&hits[1]), Some("alpha"));
     // one repository only: nothing from the other
-    let hits = query::search(&db, &[r2], &args("alpha"), None, None, 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[r2],
+        &args("alpha"),
+        None,
+        None,
+        1000,
+    )
+    .await
+    .unwrap();
     assert!(hits.iter().all(|h| h.repo == r2));
 }
 
@@ -322,9 +406,16 @@ async fn vector_lane_exact_scan_and_hnsw() {
     // nothing matches the words: only the vector lane can answer
     let q = vec![0.0, 0.1, 0.9, 0.0];
     for exact_max in [1_000_000, 0] {
-        let hits = query::search(&db, &[repo], &args("zzzz"), Some(&q), Some(&m), exact_max)
-            .await
-            .unwrap();
+        let hits = query::search(
+            &mut db.acquire().await.unwrap(),
+            &[repo],
+            &args("zzzz"),
+            Some(&q),
+            Some(&m),
+            exact_max,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             sym_name(&hits[0]),
             Some("gamma"),
@@ -335,14 +426,21 @@ async fn vector_lane_exact_scan_and_hnsw() {
         assert_eq!(sym_name(&hits[1]), Some("beta"));
     }
     // lanes agree: the name match and the vector put gamma first with both
-    let hits = query::search(&db, &[repo], &args("gamma"), Some(&q), Some(&m), 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &args("gamma"),
+        Some(&q),
+        Some(&m),
+        1000,
+    )
+    .await
+    .unwrap();
     assert_eq!(sym_name(&hits[0]), Some("gamma"));
     assert!(hits[0].matched.contains(&Lane::Vector) && hits[0].matched.contains(&Lane::Name));
     // a vector of the wrong size is ignored, not an error
     let hits = query::search(
-        &db,
+        &mut db.acquire().await.unwrap(),
         &[repo],
         &args("zzzz"),
         Some(&[1.0, 2.0]),
@@ -355,9 +453,16 @@ async fn vector_lane_exact_scan_and_hnsw() {
     // docs only through the vector lane
     let mut a = args("zzzz");
     a.scope = Scope::Docs;
-    let hits = query::search(&db, &[repo], &a, Some(&unit(3)), Some(&m), 1000)
-        .await
-        .unwrap();
+    let hits = query::search(
+        &mut db.acquire().await.unwrap(),
+        &[repo],
+        &a,
+        Some(&unit(3)),
+        Some(&m),
+        1000,
+    )
+    .await
+    .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].kind, HitKind::Section);
 }
@@ -369,32 +474,74 @@ async fn find_orders_exact_prefix_trigram_and_pages_are_stable() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
     let page = Paging::new(Some(50), None);
-    let (v, next) = query::find(&db, repo, "alpha", None, None, &page)
-        .await
-        .unwrap();
+    let (v, next) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "alpha",
+        None,
+        None,
+        &page,
+    )
+    .await
+    .unwrap();
     assert_eq!(names(&v), vec!["alpha"]);
     assert!(next.is_none());
-    let (v, _) = query::find(&db, repo, "alpa", None, None, &page)
-        .await
-        .unwrap();
+    let (v, _) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "alpa",
+        None,
+        None,
+        &page,
+    )
+    .await
+    .unwrap();
     assert_eq!(names(&v), vec!["alpha"], "trigram");
-    let (v, _) = query::find(&db, repo, "ALP", None, None, &page)
-        .await
-        .unwrap();
+    let (v, _) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "ALP",
+        None,
+        None,
+        &page,
+    )
+    .await
+    .unwrap();
     assert_eq!(names(&v), vec!["alpha"], "prefix, any case");
-    let (v, _) = query::find(&db, repo, "twin", Some("function"), Some("b.rs"), &page)
-        .await
-        .unwrap();
+    let (v, _) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "twin",
+        Some("function"),
+        Some("b.rs"),
+        &page,
+    )
+    .await
+    .unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(v[0].path.as_deref(), Some("b.rs"));
-    let (v, _) = query::find(&db, repo, "twin", Some("struct"), None, &page)
-        .await
-        .unwrap();
+    let (v, _) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "twin",
+        Some("struct"),
+        None,
+        &page,
+    )
+    .await
+    .unwrap();
     assert!(v.is_empty());
     // `%` and `_` are not wildcards
-    let (v, _) = query::find(&db, repo, "%", None, None, &page)
-        .await
-        .unwrap();
+    let (v, _) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "%",
+        None,
+        None,
+        &page,
+    )
+    .await
+    .unwrap();
     assert!(v.is_empty());
 
     // prefix `n`: n0..n5 (and `island`? no: not a prefix), paged by 2
@@ -403,7 +550,7 @@ async fn find_orders_exact_prefix_trigram_and_pages_are_stable() {
     let mut pages = 0;
     loop {
         let (v, next) = query::find(
-            &db,
+            &mut db.acquire().await.unwrap(),
             repo,
             "n",
             None,
@@ -423,12 +570,24 @@ async fn find_orders_exact_prefix_trigram_and_pages_are_stable() {
     assert_eq!(pages, 3);
 
     // a cursor of another listing, and a forged one
-    let (_, next) = query::find(&db, repo, "n", None, None, &Paging::new(Some(1), None))
-        .await
-        .unwrap();
-    let e = query::outline(&db, repo, "a.rs", &Paging::new(Some(1), next))
-        .await
-        .unwrap_err();
+    let (_, next) = query::find(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "n",
+        None,
+        None,
+        &Paging::new(Some(1), None),
+    )
+    .await
+    .unwrap();
+    let e = query::outline(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        "a.rs",
+        &Paging::new(Some(1), next),
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         e.downcast_ref::<Error>(),
         Some(Error::BadCursor(_))
@@ -438,7 +597,7 @@ async fn find_orders_exact_prefix_trigram_and_pages_are_stable() {
         &[Some("x".into()), Some("n".into()), Some("1".into())],
     );
     let e = query::find(
-        &db,
+        &mut db.acquire().await.unwrap(),
         repo,
         "n",
         None,
@@ -462,43 +621,79 @@ async fn resolve_selectors() {
         other => panic!("{other:?}"),
     };
     assert_eq!(
-        one(query::resolve(&db, repo, "a.rs::alpha").await.unwrap()),
+        one(
+            query::resolve(&mut db.acquire().await.unwrap(), repo, "a.rs::alpha")
+                .await
+                .unwrap()
+        ),
         "alpha"
     );
     assert_eq!(
-        one(query::resolve(&db, repo, "a.rs#5:beta").await.unwrap()),
+        one(
+            query::resolve(&mut db.acquire().await.unwrap(), repo, "a.rs#5:beta")
+                .await
+                .unwrap()
+        ),
         "beta"
     );
     assert_eq!(
-        one(query::resolve(&db, repo, "a.rs:6").await.unwrap()),
+        one(
+            query::resolve(&mut db.acquire().await.unwrap(), repo, "a.rs:6")
+                .await
+                .unwrap()
+        ),
         "beta",
         "path:line"
     );
     assert_eq!(
-        one(query::resolve(&db, repo, "gamma").await.unwrap()),
+        one(
+            query::resolve(&mut db.acquire().await.unwrap(), repo, "gamma")
+                .await
+                .unwrap()
+        ),
         "gamma"
     );
     assert_eq!(
-        one(query::resolve(&db, repo, "GAMMA").await.unwrap()),
+        one(
+            query::resolve(&mut db.acquire().await.unwrap(), repo, "GAMMA")
+                .await
+                .unwrap()
+        ),
         "gamma"
     );
-    match query::resolve(&db, repo, "twin").await.unwrap() {
+    match query::resolve(&mut db.acquire().await.unwrap(), repo, "twin")
+        .await
+        .unwrap()
+    {
         Resolved::Many(v) => assert_eq!(v.len(), 2),
         other => panic!("{other:?}"),
     }
     assert_eq!(
-        query::resolve(&db, repo, "nothing").await.unwrap(),
+        query::resolve(&mut db.acquire().await.unwrap(), repo, "nothing")
+            .await
+            .unwrap(),
         Resolved::None
     );
     assert_eq!(
-        query::resolve(&db, repo, "a.rs:99").await.unwrap(),
+        query::resolve(&mut db.acquire().await.unwrap(), repo, "a.rs:99")
+            .await
+            .unwrap(),
         Resolved::None
     );
-    assert_eq!(query::resolve(&db, repo, "").await.unwrap(), Resolved::None);
+    assert_eq!(
+        query::resolve(&mut db.acquire().await.unwrap(), repo, "")
+            .await
+            .unwrap(),
+        Resolved::None
+    );
     // another repository's symbols are not visible
     let other = load(&db, "github.com/acme/other", &fixture("s1", "mock"), None).await;
     let a = id(&db, repo, "a.rs::alpha").await;
-    assert!(query::symbol(&db, other, a).await.is_err());
+    assert!(
+        query::symbol(&mut db.acquire().await.unwrap(), other, a)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -506,28 +701,40 @@ async fn symbol_detail() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
     let beta = id(&db, repo, "a.rs::beta").await;
-    let d = query::symbol(&db, repo, beta).await.unwrap();
+    let d = query::symbol(&mut db.acquire().await.unwrap(), repo, beta)
+        .await
+        .unwrap();
     assert_eq!(d.symbol.name, "beta");
     assert_eq!(names(&d.callers), vec!["alpha"]);
     assert_eq!(names(&d.callees), vec!["gamma"]);
     assert_eq!(d.container.as_ref().map(|c| c.kind.as_str()), Some("file"));
     assert!(d.body.as_deref().unwrap().starts_with("fn beta()"));
     assert!(!d.truncated);
-    let alpha = query::symbol(&db, repo, id(&db, repo, "a.rs::alpha").await)
-        .await
-        .unwrap();
+    let alpha = query::symbol(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        id(&db, repo, "a.rs::alpha").await,
+    )
+    .await
+    .unwrap();
     assert_eq!(alpha.docs.len(), 1);
     assert_eq!(alpha.docs[0].section.name, "Install");
     assert_eq!(
         alpha.docs[0].heading.as_deref(),
         Some("Install > Shell completions")
     );
-    let file = query::symbol(&db, repo, id(&db, repo, "a.rs").await)
-        .await
-        .unwrap();
+    let file = query::symbol(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        id(&db, repo, "a.rs").await,
+    )
+    .await
+    .unwrap();
     assert_eq!(names(&file.members), vec!["alpha", "beta"], "source order");
     assert!(file.body.is_none());
-    let e = query::symbol(&db, repo, -1).await.unwrap_err();
+    let e = query::symbol(&mut db.acquire().await.unwrap(), repo, -1)
+        .await
+        .unwrap_err();
     assert!(matches!(
         e.downcast_ref::<Error>(),
         Some(Error::NotFound(_))
@@ -548,9 +755,17 @@ async fn neighbors_depth_direction_cycles_and_cap() {
             .collect::<Vec<_>>()
     };
 
-    let (h, capped) = query::neighbors(&db, repo, alpha, Dir::Out, &calls, 1, 100)
-        .await
-        .unwrap();
+    let (h, capped) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::Out,
+        &calls,
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary(&h), vec![("beta".to_string(), 1)]);
     assert!(!capped);
     assert_eq!(
@@ -559,16 +774,32 @@ async fn neighbors_depth_direction_cycles_and_cap() {
     );
 
     // alpha -> beta -> gamma -> alpha: the cycle ends the walk, alpha is never listed
-    let (h, capped) = query::neighbors(&db, repo, alpha, Dir::Out, &calls, 6, 100)
-        .await
-        .unwrap();
+    let (h, capped) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::Out,
+        &calls,
+        6,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(summary(&h), vec![("beta".into(), 1), ("gamma".into(), 2)]);
     assert!(!capped);
 
     // callers
-    let (h, _) = query::neighbors(&db, repo, alpha, Dir::In, &calls, 2, 100)
-        .await
-        .unwrap();
+    let (h, _) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::In,
+        &calls,
+        2,
+        100,
+    )
+    .await
+    .unwrap();
     let s = summary(&h);
     assert_eq!(s[0], ("gamma".to_string(), 1));
     assert!(
@@ -578,22 +809,46 @@ async fn neighbors_depth_direction_cycles_and_cap() {
     assert!(h.iter().all(|x| x.direction == Dir::In));
 
     // both ways, depth 1
-    let (h, _) = query::neighbors(&db, repo, alpha, Dir::Both, &calls, 1, 100)
-        .await
-        .unwrap();
+    let (h, _) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::Both,
+        &calls,
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(h.len(), 2);
 
     // relation filter: the doc that mentions alpha, with an empty list meaning every relation
-    let (h, _) = query::neighbors(&db, repo, alpha, Dir::In, &[Rel::Mentions], 1, 100)
-        .await
-        .unwrap();
+    let (h, _) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::In,
+        &[Rel::Mentions],
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         names(&h.iter().map(|x| x.symbol.clone()).collect::<Vec<_>>()),
         vec!["Install"]
     );
-    let (h, _) = query::neighbors(&db, repo, alpha, Dir::In, &[], 1, 100)
-        .await
-        .unwrap();
+    let (h, _) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::In,
+        &[],
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         h.len(),
         3,
@@ -601,18 +856,42 @@ async fn neighbors_depth_direction_cycles_and_cap() {
     );
 
     // cap
-    let (h, capped) = query::neighbors(&db, repo, alpha, Dir::Both, &calls, 3, 1)
-        .await
-        .unwrap();
+    let (h, capped) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::Both,
+        &calls,
+        3,
+        1,
+    )
+    .await
+    .unwrap();
     assert_eq!(h.len(), 1);
     assert!(capped);
-    let (_, capped) = query::neighbors(&db, repo, alpha, Dir::Out, &calls, 6, 2)
-        .await
-        .unwrap();
+    let (_, capped) = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        Dir::Out,
+        &calls,
+        6,
+        2,
+    )
+    .await
+    .unwrap();
     assert!(!capped, "exactly the cap is not over it");
-    let e = query::neighbors(&db, repo, -5, Dir::Out, &calls, 1, 10)
-        .await
-        .unwrap_err();
+    let e = query::neighbors(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        -5,
+        Dir::Out,
+        &calls,
+        1,
+        10,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         e.downcast_ref::<Error>(),
         Some(Error::NotFound(_))
@@ -630,9 +909,18 @@ async fn path_found_none_and_cap() {
     let gamma = id(&db, repo, "b.rs::gamma").await;
     let island = id(&db, repo, "pkg/c.rs::island").await;
 
-    let (p, explored) = query::path(&db, repo, n0, n5, &calls, false, 6, 20_000)
-        .await
-        .unwrap();
+    let (p, explored) = query::path(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        n0,
+        n5,
+        &calls,
+        false,
+        6,
+        20_000,
+    )
+    .await
+    .unwrap();
     let p = p.unwrap();
     assert_eq!(
         p.iter().map(|h| h.symbol.name.as_str()).collect::<Vec<_>>(),
@@ -647,49 +935,112 @@ async fn path_found_none_and_cap() {
 
     // too deep; wrong way round unless undirected
     assert!(
-        query::path(&db, repo, n0, n5, &calls, false, 3, 20_000)
-            .await
-            .unwrap()
-            .0
-            .is_none()
+        query::path(
+            &mut db.acquire().await.unwrap(),
+            repo,
+            n0,
+            n5,
+            &calls,
+            false,
+            3,
+            20_000
+        )
+        .await
+        .unwrap()
+        .0
+        .is_none()
     );
     assert!(
-        query::path(&db, repo, n5, n0, &calls, false, 6, 20_000)
-            .await
-            .unwrap()
-            .0
-            .is_none()
-    );
-    let (p, _) = query::path(&db, repo, n5, n0, &calls, true, 6, 20_000)
+        query::path(
+            &mut db.acquire().await.unwrap(),
+            repo,
+            n5,
+            n0,
+            &calls,
+            false,
+            6,
+            20_000
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .0
+        .is_none()
+    );
+    let (p, _) = query::path(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        n5,
+        n0,
+        &calls,
+        true,
+        6,
+        20_000,
+    )
+    .await
+    .unwrap();
     let p = p.unwrap();
     assert_eq!(p.len(), 5);
     assert!(p.iter().all(|h| h.direction == Dir::In));
 
     // shortest through a cycle: alpha -> beta -> gamma
-    let (p, _) = query::path(&db, repo, alpha, gamma, &calls, false, 6, 20_000)
-        .await
-        .unwrap();
+    let (p, _) = query::path(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        gamma,
+        &calls,
+        false,
+        6,
+        20_000,
+    )
+    .await
+    .unwrap();
     assert_eq!(p.unwrap().len(), 2);
     // nothing connects the island
-    let (p, explored) = query::path(&db, repo, alpha, island, &calls, true, 6, 20_000)
-        .await
-        .unwrap();
+    let (p, explored) = query::path(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        alpha,
+        island,
+        &calls,
+        true,
+        6,
+        20_000,
+    )
+    .await
+    .unwrap();
     assert!(p.is_none());
     assert!(explored >= 3);
     // same node: an empty path
     assert_eq!(
-        query::path(&db, repo, alpha, alpha, &calls, false, 6, 10)
-            .await
-            .unwrap()
-            .0,
+        query::path(
+            &mut db.acquire().await.unwrap(),
+            repo,
+            alpha,
+            alpha,
+            &calls,
+            false,
+            6,
+            10
+        )
+        .await
+        .unwrap()
+        .0,
         Some(vec![])
     );
     // the explored-nodes cap stops the walk
-    let (p, explored) = query::path(&db, repo, n0, n5, &calls, false, 6, 3)
-        .await
-        .unwrap();
+    let (p, explored) = query::path(
+        &mut db.acquire().await.unwrap(),
+        repo,
+        n0,
+        n5,
+        &calls,
+        false,
+        6,
+        3,
+    )
+    .await
+    .unwrap();
     assert!(p.is_none());
     assert!(explored <= 3, "{explored}");
 }
@@ -699,7 +1050,9 @@ async fn outline_is_in_source_order_and_pages() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
     let all = Paging::new(Some(50), None);
-    let (v, next) = query::outline(&db, repo, "a.rs", &all).await.unwrap();
+    let (v, next) = query::outline(&mut db.acquire().await.unwrap(), repo, "a.rs", &all)
+        .await
+        .unwrap();
     assert_eq!(
         names(&v),
         vec!["alpha", "beta", "twin"],
@@ -714,9 +1067,14 @@ async fn outline_is_in_source_order_and_pages() {
     let mut got = vec![];
     let mut cursor = None;
     loop {
-        let (v, next) = query::outline(&db, repo, "a.rs", &Paging::new(Some(1), cursor.clone()))
-            .await
-            .unwrap();
+        let (v, next) = query::outline(
+            &mut db.acquire().await.unwrap(),
+            repo,
+            "a.rs",
+            &Paging::new(Some(1), cursor.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(v.len(), 1);
         got.extend(v.into_iter().map(|s| s.name));
         match next {
@@ -725,10 +1083,12 @@ async fn outline_is_in_source_order_and_pages() {
         }
     }
     assert_eq!(got, vec!["alpha", "beta", "twin"]);
-    let (v, _) = query::outline(&db, repo, "README.md", &all).await.unwrap();
+    let (v, _) = query::outline(&mut db.acquire().await.unwrap(), repo, "README.md", &all)
+        .await
+        .unwrap();
     assert_eq!(names(&v), vec!["Install"], "a doc: its sections");
     assert!(
-        query::outline(&db, repo, "missing.rs", &all)
+        query::outline(&mut db.acquire().await.unwrap(), repo, "missing.rs", &all)
             .await
             .unwrap()
             .0
@@ -743,7 +1103,9 @@ async fn explain_root_module_file_and_symbol() {
     let db = db!();
     let repo = load(&db, "github.com/acme/api", &fixture("s1", "mock"), None).await;
 
-    let e = query::explain(&db, repo, None).await.unwrap();
+    let e = query::explain(&mut db.acquire().await.unwrap(), repo, None)
+        .await
+        .unwrap();
     assert_eq!((e.kind, e.target.as_str()), (ExplainKind::Repo, ""));
     assert_eq!((e.files, e.symbols), (4, 12));
     assert_eq!(e.langs["rust"], 4);
@@ -773,7 +1135,10 @@ async fn explain_root_module_file_and_symbol() {
     );
     assert!(!e.more_children);
     assert_eq!(
-        query::explain(&db, repo, Some("")).await.unwrap().kind,
+        query::explain(&mut db.acquire().await.unwrap(), repo, Some(""))
+            .await
+            .unwrap()
+            .kind,
         ExplainKind::Repo
     );
 
@@ -782,7 +1147,9 @@ async fn explain_root_module_file_and_symbol() {
         .execute(&db)
         .await
         .unwrap();
-    let e = query::explain(&db, repo, Some("pkg/")).await.unwrap();
+    let e = query::explain(&mut db.acquire().await.unwrap(), repo, Some("pkg/"))
+        .await
+        .unwrap();
     assert_eq!((e.kind, e.target.as_str()), (ExplainKind::Module, "pkg"));
     assert_eq!(e.summary.as_deref(), Some("Parses things"));
     assert_eq!(e.summary_model.as_deref(), Some("m"));
@@ -791,22 +1158,28 @@ async fn explain_root_module_file_and_symbol() {
     assert_eq!(e.children[0].path, "pkg/c.rs");
     assert_eq!(e.children[0].symbols, 7);
 
-    let e = query::explain(&db, repo, Some("a.rs")).await.unwrap();
+    let e = query::explain(&mut db.acquire().await.unwrap(), repo, Some("a.rs"))
+        .await
+        .unwrap();
     assert_eq!(e.kind, ExplainKind::File);
     assert_eq!((e.files, e.symbols), (1, 3));
     assert_eq!(names(&e.top)[0], "alpha", "by rank");
     assert_eq!(e.docs.len(), 1);
 
-    let e = query::explain(&db, repo, Some("a.rs::beta")).await.unwrap();
+    let e = query::explain(&mut db.acquire().await.unwrap(), repo, Some("a.rs::beta"))
+        .await
+        .unwrap();
     assert_eq!(
         (e.kind, e.target.as_str()),
         (ExplainKind::Symbol, "a.rs::beta")
     );
     assert_eq!(names(&e.symbol.as_ref().unwrap().callers), vec!["alpha"]);
 
-    let err = query::explain(&db, repo, Some("twin")).await.unwrap_err();
+    let err = query::explain(&mut db.acquire().await.unwrap(), repo, Some("twin"))
+        .await
+        .unwrap_err();
     assert!(matches!(err.downcast_ref::<Error>(), Some(Error::Ambiguous(c)) if c.len() == 2));
-    let err = query::explain(&db, repo, Some("nope/nothing"))
+    let err = query::explain(&mut db.acquire().await.unwrap(), repo, Some("nope/nothing"))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -816,7 +1189,9 @@ async fn explain_root_module_file_and_symbol() {
 
     // a repository with nothing indexed yet: an empty root
     let empty = new_repo(&db, "github.com/acme/empty").await;
-    let e = query::explain(&db, empty, None).await.unwrap();
+    let e = query::explain(&mut db.acquire().await.unwrap(), empty, None)
+        .await
+        .unwrap();
     assert_eq!(
         (e.kind, e.files, e.children.len()),
         (ExplainKind::Repo, 0, 0)

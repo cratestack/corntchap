@@ -12,7 +12,10 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,11 @@ const IDLE_POLL: Duration = Duration::from_secs(30);
 pub const QUIET_SECS: i64 = 6 * 3600;
 /// An `embed` job gives up after this many attempts.
 const EMBED_MAX_ATTEMPTS: i32 = 8;
+/// An `index` job and its retries give up after this many attempts (`kg.index_failed`, reason `gave_up`).
+pub const INDEX_MAX_ATTEMPTS: i32 = 8;
+/// A job whose lease lapses this many times (the worker died or hung each time) is failed for good instead of
+/// being queued again: a repository that kills its worker must not do it forever.
+pub const MAX_LAPSES: i32 = 3;
 const PROBE_TEXT: &str = "dimension probe";
 
 #[derive(sqlx::FromRow, Clone, Debug)]
@@ -83,7 +91,6 @@ pub struct Worker {
     state: AppState,
     name: String,
     embed: Option<(KgEmbed, Embedder)>,
-    model: tokio::sync::Mutex<Option<Model>>,
 }
 
 pub fn embed_config(e: &KgEmbed) -> EmbedConfig {
@@ -120,7 +127,6 @@ impl Worker {
                 let em = Embedder::new(embed_config(&e));
                 (e, em)
             }),
-            model: Default::default(),
         }
     }
 
@@ -188,6 +194,11 @@ impl Worker {
                     .await?
             }
             Ok(Outcome::Later(why)) => self.requeue_embed(&job, &why).await?,
+            // An embed job's failure is its own: the snapshot stays readable, the repository is not `failed`.
+            Err(f) if job.kind == "embed" => {
+                tracing::warn!(repo = %repo.norm_url, job = job.id, "kg: embedding failed: {f}");
+                self.requeue_embed(&job, &f.to_string()).await?;
+            }
             Err(f) => {
                 tracing::warn!(repo = %repo.norm_url, job = job.id, "kg: indexing failed: {f}");
                 self.fail(&job, &repo, &f).await?;
@@ -242,56 +253,57 @@ impl Worker {
         })
     }
 
+    /// Ends the job as this worker's: nothing happens when the lease lapsed and the leader took the job back.
     async fn finish(&self, job: &Job, state: &str, stats: Value) -> Result<()> {
         sqlx::query(
-            "update kg_jobs set state = $2, stats = $3, finished_at = now(), lease_until = null where id = $1",
+            "update kg_jobs set state = $2, stats = $3, finished_at = now(), lease_until = null
+              where id = $1 and worker = $4 and state = 'running'",
         )
         .bind(job.id)
         .bind(state)
         .bind(stats)
+        .bind(&self.name)
         .execute(self.db())
         .await?;
         Ok(())
     }
 
     /// A failed index job: the repository and job are `failed`, every pot that has the repository hears
-    /// (`kg.index_failed`, quiet for six hours), and a retry is queued unless only a trigger can help.
+    /// (`kg.index_failed`, quiet for six hours), and a retry is queued unless only a trigger can help. After
+    /// `INDEX_MAX_ATTEMPTS` attempts it gives up (`gave_up`).
     async fn fail(&self, job: &Job, repo: &Repo, f: &Failure) -> Result<()> {
+        let f = if !f.reason.waits_for_a_trigger() && job.attempts >= INDEX_MAX_ATTEMPTS {
+            Failure::new(
+                Reason::GaveUp,
+                format!(
+                    "gave up after {} attempts; the last failure was {}: {}",
+                    job.attempts,
+                    f.reason.as_str(),
+                    f.why
+                ),
+            )
+        } else {
+            f.clone()
+        };
         let mut tx = self.db().begin().await?;
         let err = f.json(job.attempts);
-        sqlx::query(
-            "update kg_jobs set state = 'failed', error = $2, finished_at = now(), lease_until = null where id = $1",
+        let owned = sqlx::query(
+            "update kg_jobs set state = 'failed', error = $2, finished_at = now(), lease_until = null
+              where id = $1 and worker = $3 and state = 'running'",
         )
         .bind(job.id)
         .bind(&err)
+        .bind(&self.name)
         .execute(&mut *tx)
-        .await?;
-        sqlx::query("update kg_repos set state = 'failed', error = $2 where id = $1 and state <> 'orphaned'")
-            .bind(job.repo_id)
-            .bind(&err)
-            .execute(&mut *tx)
-            .await?;
-        let text = format!(
-            "Could not index {} ({}): {}",
-            repo.label(),
-            f.reason.as_str(),
-            f.why
-        );
-        for (project, _) in crate::forge::events::pots_for(&mut tx, &repo.norm_url).await? {
-            restaurant::decide(
-                &mut tx,
-                Decision::new(
-                    Some(project),
-                    "kg.index_failed",
-                    f.reason.as_str(),
-                    text.clone(),
-                )
-                .keyed(repo.norm_url.clone())
-                .quiet_for(QUIET_SECS),
-            )
-            .await?;
+        .await?
+        .rows_affected();
+        if owned == 0 {
+            // the lease lapsed and the leader owns the job now (it re-queued it, or failed it itself)
+            return Ok(());
         }
+        record_failure(&mut tx, job.repo_id, repo, &f, job.attempts).await?;
         if !f.reason.waits_for_a_trigger() {
+            let wait = backoff_secs(job.attempts).max(f.retry_in.unwrap_or(0));
             enqueue::insert_job(
                 &mut tx,
                 job.repo_id,
@@ -300,7 +312,7 @@ impl Worker {
                 job.full_rebuild,
                 "retry",
                 job.attempts,
-                backoff_secs(job.attempts) as f64,
+                wait as f64,
                 None,
             )
             .await?;
@@ -311,37 +323,65 @@ impl Worker {
 
     /// An `embed` job that could not finish goes back to the queue with backoff, until it has tried enough.
     async fn requeue_embed(&self, job: &Job, why: &str) -> Result<()> {
+        let why = super::scrub_urls(why);
         if job.attempts >= EMBED_MAX_ATTEMPTS {
-            return self
-                .finish(
-                    job,
-                    "failed",
-                    json!({"error": why, "attempts": job.attempts}),
-                )
-                .await;
+            sqlx::query(
+                "update kg_jobs set state = 'failed', error = $2, finished_at = now(), lease_until = null
+                  where id = $1 and worker = $3 and state = 'running'",
+            )
+            .bind(job.id)
+            .bind(json!({"reason": "embed", "why": why, "attempts": job.attempts}))
+            .bind(&self.name)
+            .execute(self.db())
+            .await?;
+            return Ok(());
         }
-        sqlx::query(
+        let r = sqlx::query(
             "update kg_jobs set state = 'queued', worker = null, lease_until = null, error = $2,
                     run_after = now() + make_interval(secs => $3::float8)
-              where id = $1",
+              where id = $1 and worker = $4 and state = 'running'",
         )
         .bind(job.id)
         .bind(json!({"reason": "embed", "why": why, "attempts": job.attempts}))
         .bind(backoff_secs(job.attempts) as f64)
+        .bind(&self.name)
         .execute(self.db())
-        .await?;
-        Ok(())
+        .await;
+        match r {
+            Ok(_) => Ok(()),
+            // another embed job is queued for the repository already: it does this one's work
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23505") => {
+                self.finish(
+                    job,
+                    "skipped",
+                    json!({"skipped": "another embed job is queued"}),
+                )
+                .await
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
-    /// The model rows of the configured endpoint, registered on first use. None without an endpoint, or while
-    /// it cannot be asked for its dimension.
+    /// The embedding model this worker may write vectors for: the deployment's ACTIVE model, when the configured
+    /// endpoint is that model (`KG_EMBED_MODEL`, and `KG_EMBED_DIMS` when set). The first model of a deployment
+    /// is registered here and becomes the active one. None without an endpoint, while it cannot be asked for its
+    /// dimension, or when it is not the active model (`corntchap kg-reembed` switches): chunks then get no vector
+    /// from this worker.
     async fn model(&self) -> Result<Option<Model>> {
         let Some((cfg, embedder)) = &self.embed else {
             return Ok(None);
         };
-        let mut cached = self.model.lock().await;
-        if let Some(m) = cached.as_ref() {
-            return Ok(Some(m.clone()));
+        if let Some(active) = models::active(self.db()).await.map_err(model_error)? {
+            return Ok(if matches_active(cfg, &active) {
+                Some(active)
+            } else {
+                tracing::warn!(
+                    "kg: KG_EMBED_MODEL {} is not the active embedding model {}: run `corntchap kg-reembed` to switch; chunks get no vector meanwhile",
+                    cfg.model,
+                    active.name
+                );
+                None
+            });
         }
         let dims = match cfg.dims {
             Some(d) => d,
@@ -355,40 +395,58 @@ impl Worker {
         };
         let m = models::ensure(self.db(), &cfg.model, dims)
             .await
-            .map_err(|e| {
-                crate::error::Error::Internal(format!("registering the embedding model: {e}"))
-            })?;
-        *cached = Some(m.clone());
-        Ok(Some(m))
+            .map_err(model_error)?;
+        // another process may have registered a different model first: the active one decides
+        Ok(models::active(self.db())
+            .await
+            .map_err(model_error)?
+            .filter(|a| a.id == m.id))
     }
 
-    fn extract_options(&self) -> ExtractOptions {
+    /// Extraction options. `model_name` is the model chunk vectors are keyed by (`embed_sha`): the active model's,
+    /// whether or not this worker can embed for it, so a later embed job finds the chunks it stored.
+    fn extract_options(&self, model_name: &str, cancel: Arc<AtomicBool>) -> ExtractOptions {
         let k = &self.state.config.kg;
         ExtractOptions {
             ignore_globs: k.ignore_globs.clone(),
             max_files: k.max_files,
             extract_pdfs: k.extract_pdfs,
             embed_max_chars: self.embed.as_ref().map(|e| e.0.max_chars).unwrap_or(8000),
-            model_name: self
-                .embed
-                .as_ref()
-                .map(|e| e.0.model.clone())
-                .unwrap_or_default(),
+            model_name: model_name.to_string(),
+            max_unpacked_bytes: k.max_unpacked_mb * 1024 * 1024,
+            cancel: Some(cancel),
         }
     }
 
+    /// The forge access of a repository: None for a `KG_LOCAL_REPOS` directory.
+    async fn remote(&self, repo: &Repo) -> std::result::Result<Option<fetch::Remote>, Failure> {
+        if fetch::local_dir(&self.state.config.kg, &repo.norm_url).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(fetch::remote(&self.state, &repo.norm_url).await?))
+    }
+
     /// Resolves, fetches and extracts one commit: (branch, sha, snapshot), or None when `sha` is already
-    /// `skip_if` (nothing was downloaded).
+    /// `skip_if` (nothing was downloaded). Chunks are keyed by `model_name`.
     async fn snapshot(
         &self,
         repo: &Repo,
+        remote: Option<&fetch::Remote>,
+        model_name: &str,
         want_sha: Option<&str>,
         skip_if: Option<&str>,
     ) -> std::result::Result<Option<(String, String, Snapshot)>, Failure> {
         let k = &self.state.config.kg;
-        let opts = self.extract_options();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = self.extract_options(model_name, cancel.clone());
         let limit = Duration::from_secs(60 * k.index_timeout_min);
-        if let Some(dir) = fetch::local_dir(k, &repo.norm_url).cloned() {
+        let Some(remote) = remote else {
+            let Some(dir) = fetch::local_dir(k, &repo.norm_url).cloned() else {
+                return Err(Failure::new(
+                    Reason::Fetch,
+                    "no checkout and no forge access",
+                ));
+            };
             let max_files = k.max_files;
             let inputs = tokio::task::spawn_blocking(move || fetch::read_local(&dir, max_files))
                 .await
@@ -402,10 +460,10 @@ impl Worker {
                 return Ok(None);
             }
             let s = sha.clone();
-            let snap = run_blocking(limit, move || extract::snapshot(&s, inputs, &opts)).await?;
+            let snap =
+                run_blocking(limit, cancel, move || extract::snapshot(&s, inputs, &opts)).await?;
             return Ok(Some(("local".to_string(), sha, snap)));
-        }
-        let remote = fetch::remote(&self.state, &repo.norm_url).await?;
+        };
         let branch = match &repo.branch {
             Some(b) if want_sha.is_some() => b.clone(),
             _ => remote.default_branch().await?,
@@ -426,7 +484,7 @@ impl Worker {
             .download(&sha, &tmp.0, k.max_archive_mb * 1024 * 1024)
             .await?;
         let (path, s) = (tmp.0.clone(), sha.clone());
-        let snap = run_blocking(limit, move || {
+        let snap = run_blocking(limit, cancel, move || {
             let inputs = extract::read_archive(&path, &opts)?;
             extract::snapshot(&s, inputs, &opts)
         })
@@ -446,24 +504,51 @@ impl Worker {
             .bind(job.repo_id)
             .execute(db)
             .await?;
+        let remote = self.remote(repo).await?;
+        // Whether anybody can read the repository: refreshed on every index (a repository can go private or public).
+        if let Some(r) = &remote
+            && let Some(public) = r.is_public().await
+        {
+            sqlx::query(
+                "update kg_repos set public = $2 where id = $1 and public is distinct from $2",
+            )
+            .bind(job.repo_id)
+            .bind(public)
+            .execute(db)
+            .await?;
+        }
         // A rebuild never skips; otherwise the indexed commit is a no-op (checked before downloading).
         let skip_if = if job.full_rebuild {
             None
         } else {
             repo.indexed_sha.as_deref()
         };
-        let Some((branch, sha, snap)) = self.snapshot(repo, job.sha.as_deref(), skip_if).await?
+        let model = self.model().await?;
+        // The active model, whether or not this worker can embed for it: its vectors are carried over to the
+        // rewritten chunks (by `embed_sha`) either way, and the chunks are keyed by its name.
+        let active = models::active(db).await.map_err(model_error)?;
+        let model_name = active.as_ref().map(|a| a.name.clone()).unwrap_or_else(|| {
+            self.embed
+                .as_ref()
+                .map(|e| e.0.model.clone())
+                .unwrap_or_default()
+        });
+        let Some((branch, sha, snap)) = self
+            .snapshot(
+                repo,
+                remote.as_ref(),
+                &model_name,
+                job.sha.as_deref(),
+                skip_if,
+            )
+            .await?
         else {
             return Ok(Outcome::Skipped(format!(
                 "{} is already indexed",
                 repo.indexed_sha.as_deref().unwrap_or("this commit")
             )));
         };
-        let provider = if fetch::local_dir(&self.state.config.kg, &repo.norm_url).is_some() {
-            None
-        } else {
-            Some("github")
-        };
+        let provider = remote.as_ref().map(|_| "github");
         sqlx::query(
             "update kg_repos set branch = $2, provider = coalesce($3, provider) where id = $1",
         )
@@ -482,8 +567,8 @@ impl Worker {
         }
 
         // Embed what is new, outside the transaction; a failure leaves the vectors out and an embed job behind.
-        let model = self.model().await?;
         let mut embed_error: Option<String> = None;
+        let mut unembeddable: HashSet<kg::model::Sha> = HashSet::new();
         if let (Some(m), Some((cfg, embedder))) = (&model, &self.embed) {
             let changed_set: HashSet<&str> = changed.changed.iter().map(String::as_str).collect();
             let mut wanted: Vec<(kg::model::Sha, &str)> = Vec::new();
@@ -503,20 +588,21 @@ impl Worker {
                 .collect();
             for group in todo.chunks((cfg.batch * cfg.concurrency).max(1)) {
                 let inputs: Vec<String> = group.iter().map(|(_, t)| t.to_string()).collect();
-                match embedder.embed(&inputs).await {
-                    Ok(v) if v.len() == group.len() => {
-                        let pairs: Vec<_> = group.iter().map(|(s, _)| *s).zip(v).collect();
+                match Box::pin(embedder.embed_lenient(&inputs)).await {
+                    Ok(v) => {
+                        let mut pairs = Vec::with_capacity(group.len());
+                        for ((sha, _), e) in group.iter().zip(v) {
+                            match e {
+                                Some(e) => pairs.push((*sha, e)),
+                                // the endpoint refused this input on its own: it is skipped, not retried forever
+                                None => {
+                                    unembeddable.insert(*sha);
+                                }
+                            }
+                        }
                         store::save_pending(db, job.id, m.id, &pairs)
                             .await
                             .map_err(db_failure)?;
-                    }
-                    Ok(v) => {
-                        embed_error = Some(format!(
-                            "asked for {} vectors, got {}",
-                            group.len(),
-                            v.len()
-                        ));
-                        break;
                     }
                     Err(e) => {
                         embed_error = Some(e.to_string());
@@ -526,15 +612,20 @@ impl Worker {
             }
         }
 
-        let stats = store::apply(db, job.repo_id, job.id, &snap, &changed, model.as_ref())
+        let stats = store::apply(db, job.repo_id, job.id, &snap, &changed, active.as_ref())
             .await
             .map_err(db_failure)?;
         let (chunks, embedded) = (
             stats["chunks"].as_i64().unwrap_or(0),
             stats["embedded"].as_i64().unwrap_or(0),
         );
+        let refused = snap
+            .chunks
+            .iter()
+            .filter(|c| unembeddable.contains(&c.embed_sha))
+            .count() as i64;
         // A configured endpoint that left chunks without vectors (down, or unreachable for the dimension probe).
-        if self.embed.is_some() && embedded < chunks {
+        if self.embed.is_some() && embedded + refused < chunks {
             if let Some(e) = &embed_error {
                 tracing::warn!(repo = %repo.norm_url, "kg: indexed without all vectors: {e}");
             }
@@ -577,7 +668,72 @@ impl Worker {
         Ok(Outcome::Done(stats))
     }
 
-    /// Embeds the chunks of the indexed commit that still have no vector.
+    /// Phase one of `kg-reembed`: embeds the chunks of one repository's indexed commit under the NEW model into
+    /// `kg_pending_vectors` (held by a finished job row), so the rebuild after the switch finds every vector
+    /// ready. Nothing readers see changes. Returns how many vectors were stored; a repository that cannot be read
+    /// is an error the caller reports and skips (its rebuild embeds inline).
+    pub async fn prefill(&self, repo_id: Uuid, new: &Model) -> anyhow::Result<usize> {
+        let db = self.db();
+        let Some((cfg, embedder)) = &self.embed else {
+            anyhow::bail!("no embedding endpoint is configured");
+        };
+        let repo: Repo = sqlx::query_as(
+            "select norm_url, branch, indexed_sha, state, full_name from kg_repos where id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(db)
+        .await?;
+        let Some(indexed) = repo.indexed_sha.clone() else {
+            return Ok(0);
+        };
+        let unreadable = |f: Failure| anyhow::Error::new(Unreadable(f.to_string()));
+        let remote = self.remote(&repo).await.map_err(unreadable)?;
+        let Some((_, _, snap)) = self
+            .snapshot(&repo, remote.as_ref(), &new.name, Some(&indexed), None)
+            .await
+            .map_err(unreadable)?
+        else {
+            return Ok(0);
+        };
+        // a finished job row owns the pending vectors (it is never claimed; retention removes it with them)
+        let job: i64 = sqlx::query_scalar(
+            "insert into kg_jobs (repo_id, kind, sha, reason, state, finished_at, stats)
+             values ($1, 'embed', $2, 'model', 'done', now(), '{\"switch\": true}') returning id",
+        )
+        .bind(repo_id)
+        .bind(&indexed)
+        .fetch_one(db)
+        .await?;
+        let mut wanted: Vec<(kg::model::Sha, &str)> = Vec::new();
+        let mut seen = HashSet::new();
+        for c in &snap.chunks {
+            if seen.insert(c.embed_sha) {
+                wanted.push((c.embed_sha, c.embed_input.as_str()));
+            }
+        }
+        let shas: Vec<_> = wanted.iter().map(|(s, _)| *s).collect();
+        let known = store::known_vectors(db, new.id, &shas).await?;
+        let todo: Vec<_> = wanted
+            .into_iter()
+            .filter(|(s, _)| !known.contains_key(s))
+            .collect();
+        let mut stored = 0;
+        for group in todo.chunks((cfg.batch * cfg.concurrency).max(1)) {
+            let inputs: Vec<String> = group.iter().map(|(_, t)| t.to_string()).collect();
+            let v = Box::pin(embedder.embed_lenient(&inputs)).await?;
+            let pairs: Vec<_> = group
+                .iter()
+                .zip(v)
+                .filter_map(|((s, _), e)| e.map(|e| (*s, e)))
+                .collect();
+            stored += pairs.len();
+            store::save_pending(db, job, new.id, &pairs).await?;
+        }
+        Ok(stored)
+    }
+
+    /// Embeds the chunks of the indexed commit that still have no vector. Every error here is the embed job's own
+    /// (the caller queues it again); it never touches the repository's state.
     async fn embed_job(&self, job: &Job, repo: &Repo) -> std::result::Result<Outcome, Failure> {
         let db = self.db();
         let Some(indexed) = repo.indexed_sha.as_deref() else {
@@ -601,10 +757,14 @@ impl Worker {
         }
         let Some(model) = self.model().await? else {
             return Ok(Outcome::Later(
-                "the embedding endpoint does not answer".into(),
+                "the embedding endpoint does not answer, or is not the active embedding model (corntchap kg-reembed switches)".into(),
             ));
         };
-        let Some((_, sha, snap)) = self.snapshot(repo, Some(indexed), None).await? else {
+        let remote = self.remote(repo).await?;
+        let Some((_, sha, snap)) = self
+            .snapshot(repo, remote.as_ref(), &model.name, Some(indexed), None)
+            .await?
+        else {
             return Ok(Outcome::Skipped("nothing to read".into()));
         };
         if sha != indexed {
@@ -646,12 +806,23 @@ impl Worker {
             .filter(|(s, _)| still.contains(s.as_slice()))
             .collect();
         let mut failed: Option<String> = None;
+        let mut refused = 0usize;
         for group in todo.chunks((cfg.batch * cfg.concurrency).max(1)) {
             let inputs: Vec<String> = group.iter().map(|(_, t)| t.to_string()).collect();
-            match embedder.embed(&inputs).await {
-                Ok(v) if v.len() == group.len() => {
-                    let shas: Vec<Vec<u8>> = group.iter().map(|(s, _)| s.to_vec()).collect();
-                    let vecs: Vec<String> = v.iter().map(|e| vec_text(e)).collect();
+            match Box::pin(embedder.embed_lenient(&inputs)).await {
+                Ok(v) => {
+                    let mut shas: Vec<Vec<u8>> = Vec::new();
+                    let mut vecs: Vec<String> = Vec::new();
+                    for ((sha, _), e) in group.iter().zip(v) {
+                        match e {
+                            Some(e) => {
+                                shas.push(sha.to_vec());
+                                vecs.push(vec_text(&e));
+                            }
+                            // refused on its own by the endpoint: left without a vector, not retried for ever
+                            None => refused += 1,
+                        }
+                    }
                     sqlx::query(
                         "update kg_chunks c set embedding = t.e::halfvec, model_id = $2
                            from unnest($3::bytea[], $4::text[]) as t(s, e)
@@ -663,14 +834,6 @@ impl Worker {
                     .bind(&vecs)
                     .execute(db)
                     .await?;
-                }
-                Ok(v) => {
-                    failed = Some(format!(
-                        "asked for {} vectors, got {}",
-                        group.len(),
-                        v.len()
-                    ));
-                    break;
                 }
                 Err(e) => {
                     failed = Some(e.to_string());
@@ -689,16 +852,62 @@ impl Worker {
             .execute(db)
             .await?;
         match failed {
-            Some(why) if embedded < chunks => Ok(Outcome::Later(why)),
-            _ => Ok(Outcome::Done(
-                json!({"embedded": embedded, "chunks": chunks}),
+            Some(why) => Ok(Outcome::Later(why)),
+            None => Ok(Outcome::Done(
+                json!({"embedded": embedded, "chunks": chunks, "refused": refused}),
             )),
         }
     }
 }
 
+/// A repository whose commit could not be read for `kg-reembed`: skipped there (its rebuild embeds inline).
+#[derive(Debug)]
+pub struct Unreadable(pub String);
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
 fn db_failure(e: anyhow::Error) -> Failure {
     Failure::new(Reason::Db, format!("{e:#}"))
+}
+
+fn model_error(e: anyhow::Error) -> crate::error::Error {
+    crate::error::Error::Internal(format!("embedding model: {e:#}"))
+}
+
+/// Is the configured endpoint the active model? The name must be the same, and so must the dimension when
+/// `KG_EMBED_DIMS` says one.
+pub fn matches_active(cfg: &KgEmbed, active: &Model) -> bool {
+    cfg.model == active.name && cfg.dims.is_none_or(|d| d == active.dims)
+}
+
+/// The startup check of `serve`, `kg-worker` and `kg-reembed`: the configured embedding model must be the active
+/// one (or there must be no active model yet). Otherwise the operator is told what to run.
+pub async fn check_model(state: &AppState) -> anyhow::Result<()> {
+    let Some(cfg) = &state.config.kg.embed else {
+        return Ok(());
+    };
+    if let Some(active) = models::active(&state.db).await?
+        && !matches_active(cfg, &active)
+    {
+        anyhow::bail!(
+            "KG_EMBED_MODEL {} (dims {}) is not the active embedding model {} (dims {}). Run `corntchap kg-reembed` to \
+             switch the code graph and memories to the new model (the server keeps answering meanwhile), or set \
+             KG_EMBED_MODEL/KG_EMBED_DIMS back to the active model.",
+            cfg.model,
+            cfg.dims
+                .map(|d| d.to_string())
+                .unwrap_or_else(|| "unset".into()),
+            active.name,
+            active.dims
+        );
+    }
+    Ok(())
 }
 
 /// pgvector's text form `[0.1,0.2]`.
@@ -715,19 +924,24 @@ fn vec_text(v: &[f32]) -> String {
     s
 }
 
-/// CPU-bound extraction on the blocking pool, bounded by `limit` (`parse_timeout`).
+/// CPU-bound extraction on the blocking pool, bounded by `limit` (`parse_timeout`). When the limit passes the
+/// `cancel` flag is raised: the extraction stops at its next file instead of running on, unseen, on the pool.
 async fn run_blocking<T: Send + 'static>(
     limit: Duration,
+    cancel: Arc<AtomicBool>,
     f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> std::result::Result<T, Failure> {
     match tokio::time::timeout(limit, tokio::task::spawn_blocking(f)).await {
-        Err(_) => Err(Failure::new(
-            Reason::ParseTimeout,
-            format!(
-                "extraction took longer than {} minutes (KG_INDEX_TIMEOUT_MIN)",
-                limit.as_secs() / 60
-            ),
-        )),
+        Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
+            Err(Failure::new(
+                Reason::ParseTimeout,
+                format!(
+                    "extraction took longer than {} minutes (KG_INDEX_TIMEOUT_MIN)",
+                    limit.as_secs() / 60
+                ),
+            ))
+        }
         Ok(Err(e)) => Err(Failure::new(
             Reason::Fetch,
             format!("extraction crashed: {e}"),
@@ -736,6 +950,10 @@ async fn run_blocking<T: Send + 'static>(
             let msg = format!("{e:#}");
             let reason = if msg.contains("KG_MAX_FILES") {
                 Reason::TooManyFiles
+            } else if msg.contains("KG_MAX_UNPACKED_MB") {
+                Reason::TooLarge
+            } else if msg.contains("was cancelled") {
+                Reason::ParseTimeout
             } else {
                 Reason::Fetch
             };
@@ -743,6 +961,45 @@ async fn run_blocking<T: Send + 'static>(
         }
         Ok(Ok(Ok(v))) => Ok(v),
     }
+}
+
+/// The repository is `failed` with the error, and every pot that has it hears (`kg.index_failed`, quiet for six
+/// hours per reason).
+async fn record_failure(
+    tx: &mut sqlx::PgConnection,
+    repo_id: Uuid,
+    repo: &Repo,
+    f: &Failure,
+    attempts: i32,
+) -> Result<()> {
+    sqlx::query(
+        "update kg_repos set state = 'failed', error = $2 where id = $1 and state <> 'orphaned'",
+    )
+    .bind(repo_id)
+    .bind(f.json(attempts))
+    .execute(&mut *tx)
+    .await?;
+    let text = format!(
+        "Could not index {} ({}): {}",
+        repo.label(),
+        f.reason.as_str(),
+        f.why
+    );
+    for (project, _) in crate::forge::events::pots_for(&mut *tx, &repo.norm_url).await? {
+        restaurant::decide(
+            &mut *tx,
+            Decision::new(
+                Some(project),
+                "kg.index_failed",
+                f.reason.as_str(),
+                text.clone(),
+            )
+            .keyed(repo.norm_url.clone())
+            .quiet_for(QUIET_SECS),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// A downloaded archive, removed when dropped.
@@ -803,7 +1060,9 @@ pub async fn run(state: AppState, concurrency: usize) {
 }
 
 /// Jobs whose worker stopped heartbeating go back to the queue (attempts kept); a lapsed job whose repository
-/// already has a queued job of that kind is dropped in its favour. Returns how many were re-queued.
+/// already has a queued job of that kind is dropped in its favour. A job whose lease lapsed `MAX_LAPSES` times
+/// (its worker died or hung each time: a repository that kills its worker) is failed for good (`gave_up`) and the
+/// repository is `failed`. Returns how many were re-queued.
 pub async fn reap_leases(db: &PgPool) -> Result<u64> {
     let mut tx = db.begin().await?;
     sqlx::query(
@@ -814,24 +1073,60 @@ pub async fn reap_leases(db: &PgPool) -> Result<u64> {
     )
     .execute(&mut *tx)
     .await?;
-    let repos: Vec<Uuid> = sqlx::query_scalar(
-        "update kg_jobs set state = 'queued', worker = null, lease_until = null, run_after = now(),
-                error = jsonb_build_object('why', 'worker lease lapsed')
-          where state = 'running' and lease_until < now()
-          returning repo_id",
+    let lapsed: Vec<(i64, Uuid, String, i32, i32)> = sqlx::query_as(
+        "select id, repo_id, kind, lapses, attempts from kg_jobs
+          where state = 'running' and lease_until < now() order by id for update skip locked",
     )
     .fetch_all(&mut *tx)
     .await?;
-    let n = repos.len() as u64;
-    if !repos.is_empty() {
+    let mut requeued: Vec<Uuid> = Vec::new();
+    for (id, repo_id, kind, lapses, attempts) in lapsed {
+        if lapses + 1 >= MAX_LAPSES {
+            let f = Failure::new(
+                Reason::GaveUp,
+                format!(
+                    "gave up: the worker stopped answering {MAX_LAPSES} times while working on it (a very large or hostile repository?)"
+                ),
+            );
+            sqlx::query(
+                "update kg_jobs set state = 'failed', lapses = lapses + 1, finished_at = now(), lease_until = null, error = $2
+                  where id = $1",
+            )
+            .bind(id)
+            .bind(f.json(attempts))
+            .execute(&mut *tx)
+            .await?;
+            let repo: Option<Repo> = sqlx::query_as(
+                "select norm_url, branch, indexed_sha, state, full_name from kg_repos where id = $1",
+            )
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let (Some(repo), "index") = (repo, kind.as_str()) {
+                record_failure(&mut tx, repo_id, &repo, &f, attempts).await?;
+            }
+            continue;
+        }
+        sqlx::query(
+            "update kg_jobs set state = 'queued', worker = null, lease_until = null, run_after = now(),
+                    lapses = lapses + 1, error = jsonb_build_object('why', 'worker lease lapsed')
+              where id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        requeued.push(repo_id);
+    }
+    let n = requeued.len() as u64;
+    if !requeued.is_empty() {
         sqlx::query(
             "update kg_repos set state = case when indexed_sha is null then 'queued' else 'ready' end
               where id = any($1) and state = 'indexing'",
         )
-        .bind(&repos)
+        .bind(&requeued)
         .execute(&mut *tx)
         .await?;
-        for r in &repos {
+        for r in &requeued {
             sqlx::query("select pg_notify('kg', $1)")
                 .bind(r.to_string())
                 .execute(&mut *tx)
@@ -843,24 +1138,34 @@ pub async fn reap_leases(db: &PgPool) -> Result<u64> {
 }
 
 /// The leader's poll: repositories nobody pushed to for `KG_POLL_MINUTES` get their head read from the
-/// forge and an index job when it moved. Covers missed webhooks and repositories the App does not see.
+/// forge and an index job when it moved. Covers missed webhooks and repositories the App does not see. Each run
+/// takes the repositories polled longest ago (`polled_at`), 500 at most, so a large instance rotates through all
+/// of them instead of re-reading the same first ones. A repository the indexer gave up on is looked at once a day.
 /// Returns how many jobs were queued.
 pub async fn poll_heads(state: &AppState) -> Result<usize> {
     let k = &state.config.kg;
     let due: Vec<(Uuid, String, String, Option<String>, Option<String>)> = sqlx::query_as(
         "select r.id, r.norm_url, r.url, r.branch, r.indexed_sha from kg_repos r
           where r.state in ('ready', 'failed')
+            and (r.polled_at is null or r.polled_at < now() - make_interval(mins => $1::int))
+            and (r.error->>'reason' is distinct from 'gave_up' or r.polled_at is null
+                 or r.polled_at < now() - interval '1 day')
             and not exists (select 1 from kg_jobs j where j.repo_id = r.id and j.kind = 'index'
                               and (j.state in ('queued', 'running')
                                    or j.created_at > now() - make_interval(mins => $1::int)))
-          order by r.updated_at limit 500",
+          order by r.polled_at nulls first, r.id limit 500",
     )
     .bind(k.poll_minutes as i32)
     .fetch_all(&state.db)
     .await?;
     let mut queued = 0;
     let mut seen: HashSet<String> = HashSet::new();
-    for (_, norm, url, branch, indexed) in due {
+    for (id, norm, url, branch, indexed) in due {
+        // rotate first: a repository that errors or is skipped still goes to the back of the line
+        sqlx::query("update kg_repos set polled_at = now() where id = $1")
+            .bind(id)
+            .execute(&state.db)
+            .await?;
         if fetch::local_dir(k, &norm).is_some() || !seen.insert(norm.clone()) {
             continue;
         }
@@ -891,4 +1196,36 @@ pub async fn poll_heads(state: &AppState) -> Result<usize> {
         }
     }
     Ok(queued)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(model: &str, dims: Option<i32>) -> KgEmbed {
+        KgEmbed {
+            url: "http://tei/v1".into(),
+            model: model.into(),
+            dims,
+            api_key: None,
+            batch: 8,
+            concurrency: 2,
+            max_chars: 4000,
+            query_prefix: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_active_model_may_write_vectors() {
+        let active = Model {
+            id: 1,
+            name: "qwen".into(),
+            dims: 1024,
+        };
+        assert!(matches_active(&cfg("qwen", Some(1024)), &active));
+        // dims left to the endpoint: the name decides
+        assert!(matches_active(&cfg("qwen", None), &active));
+        assert!(!matches_active(&cfg("qwen", Some(768)), &active));
+        assert!(!matches_active(&cfg("other", Some(1024)), &active));
+    }
 }

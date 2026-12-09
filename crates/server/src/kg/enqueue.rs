@@ -9,15 +9,25 @@ use uuid::Uuid;
 use super::fetch::split_norm_url;
 use crate::error::Result;
 
-/// Registers the repository (clearing an orphan mark: a re-add keeps the graph it had).
-pub const UPSERT_REPO: &str =
+/// Registers the repository. Never updates an existing row (a webhook or `add_repo` must not wait for a running
+/// apply, or for whoever else holds the row): an existing repository is read ([`SELECT_REPO`]) and an orphan
+/// cleared by [`UNORPHAN_REPO`], which skips a row somebody else has locked.
+pub const INSERT_REPO: &str =
     "insert into kg_repos (norm_url, url, provider, full_name) values ($1, $2, $3, $4)
-     on conflict (norm_url) do update set
-       state = case when kg_repos.state = 'orphaned'
-                    then case when kg_repos.indexed_sha is null then 'queued' else 'ready' end
-                    else kg_repos.state end,
-       orphaned_at = null
+     on conflict (norm_url) do nothing
      returning id, state, indexed_sha";
+
+pub const SELECT_REPO: &str = "select id, state, indexed_sha from kg_repos where norm_url = $1";
+
+/// A re-add keeps the graph it had. `skip locked`: the only holders of an orphan's row are the purge (about to
+/// delete it) and another re-add; a skipped row is tried again, and once the purge is done it is inserted fresh.
+pub const UNORPHAN_REPO: &str = "update kg_repos set
+       state = case when indexed_sha is null then 'queued' else 'ready' end, orphaned_at = null
+     where id = (select id from kg_repos where norm_url = $1 and state = 'orphaned' for update skip locked)
+     returning id, state, indexed_sha";
+
+/// Rounds a re-add waits for a locked orphan before giving up (50 ms apart).
+const UNORPHAN_TRIES: usize = 40;
 
 /// One queued job per (repository, kind): a second request moves the first (newest sha wins, a rebuild is
 /// never lost, the earlier `run_after` wins). A `retry` never overwrites what a trigger asked for.
@@ -48,6 +58,9 @@ pub struct Request<'a> {
     pub reason: &'a str,
     pub by: Option<Uuid>,
     pub full_rebuild: bool,
+    /// The team of the pot that is adding the repository: it may read the graph when this call creates it (or
+    /// brings it back from an orphan). None: no pot is adding it (a push, a poll, a reindex).
+    pub team: Option<Uuid>,
 }
 
 /// Upserts `kg_repos` and queues an `index` job (and `pg_notify('kg', repo_id)`), in the caller's transaction.
@@ -70,6 +83,7 @@ pub async fn enqueue(
             reason,
             by,
             full_rebuild: false,
+            team: None,
         },
     )
     .await
@@ -81,13 +95,22 @@ pub async fn enqueue_request(c: &mut PgConnection, r: &Request<'_>) -> Result<Op
         provider_of(r.norm_url),
         split_norm_url(r.norm_url).map(|(_, f)| f),
     );
-    let (repo, state, indexed): (Uuid, String, Option<String>) = sqlx::query_as(UPSERT_REPO)
-        .bind(r.norm_url)
-        .bind(r.url)
-        .bind(provider)
-        .bind(full_name)
-        .fetch_one(&mut *c)
+    lock_url(c, r.norm_url).await?;
+    let (repo, state, indexed, fresh) = upsert_repo(c, r, provider, full_name).await?;
+    if fresh && let Some(team) = r.team {
+        // The first pot's team: the add that caused the fetch. Later teams get no row (see `kg::access`).
+        sqlx::query("delete from kg_repo_teams where repo_id = $1")
+            .bind(repo)
+            .execute(&mut *c)
+            .await?;
+        sqlx::query(
+            "insert into kg_repo_teams (repo_id, team_id) values ($1, $2) on conflict do nothing",
+        )
+        .bind(repo)
+        .bind(team)
+        .execute(&mut *c)
         .await?;
+    }
     let added = matches!(r.reason, "repo_added" | "migration");
     if !r.full_rebuild
         && indexed.is_some()
@@ -108,6 +131,71 @@ pub async fn enqueue_request(c: &mut PgConnection, r: &Request<'_>) -> Result<Op
     )
     .await?;
     Ok(Some(id))
+}
+
+/// Serializes adding and orphaning one repository url (held to the end of the transaction): a pot that leaves and a
+/// pot that arrives cannot both decide on a stale view of "does any pot have it". Not the lock of an apply.
+async fn lock_url(c: &mut PgConnection, norm_url: &str) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('kg:url:' || $1, 0))")
+        .bind(norm_url)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// Finds or creates the repository without waiting for a busy row: (id, state, indexed sha, whether this call
+/// created it or brought it back from an orphan, so the adding pot's team owns the graph).
+async fn upsert_repo(
+    c: &mut PgConnection,
+    r: &Request<'_>,
+    provider: Option<&str>,
+    full_name: Option<String>,
+) -> Result<(Uuid, String, Option<String>, bool)> {
+    let made: Option<(Uuid, String, Option<String>)> = sqlx::query_as(INSERT_REPO)
+        .bind(r.norm_url)
+        .bind(r.url)
+        .bind(provider)
+        .bind(&full_name)
+        .fetch_optional(&mut *c)
+        .await?;
+    if let Some((id, state, indexed)) = made {
+        return Ok((id, state, indexed, true));
+    }
+    for _ in 0..UNORPHAN_TRIES {
+        let row: Option<(Uuid, String, Option<String>)> = sqlx::query_as(SELECT_REPO)
+            .bind(r.norm_url)
+            .fetch_optional(&mut *c)
+            .await?;
+        let Some((id, state, indexed)) = row else {
+            // purged between the insert and the read: create it again
+            let made: Option<(Uuid, String, Option<String>)> = sqlx::query_as(INSERT_REPO)
+                .bind(r.norm_url)
+                .bind(r.url)
+                .bind(provider)
+                .bind(&full_name)
+                .fetch_optional(&mut *c)
+                .await?;
+            match made {
+                Some((id, state, indexed)) => return Ok((id, state, indexed, true)),
+                None => continue,
+            }
+        };
+        if state != "orphaned" {
+            return Ok((id, state, indexed, false));
+        }
+        let back: Option<(Uuid, String, Option<String>)> = sqlx::query_as(UNORPHAN_REPO)
+            .bind(r.norm_url)
+            .fetch_optional(&mut *c)
+            .await?;
+        if let Some((id, state, indexed)) = back {
+            return Ok((id, state, indexed, true));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(crate::error::Error::Conflict(format!(
+        "the code graph of {} is being removed; try again in a moment",
+        r.norm_url
+    )))
 }
 
 /// The job upsert of [`UPSERT_JOB`] plus the notification.
@@ -144,6 +232,7 @@ pub async fn insert_job(
 /// After a pot lost a repository: when no pot has its `norm_url` any more the graph is marked orphaned (the
 /// leader deletes it after `KG_ORPHAN_DAYS`; a re-add clears the mark).
 pub async fn orphan_if_unused(c: &mut PgConnection, norm_url: &str) -> Result<()> {
+    lock_url(c, norm_url).await?;
     sqlx::query(
         "update kg_repos set state = 'orphaned', orphaned_at = now()
           where norm_url = $1 and state <> 'orphaned'
@@ -155,15 +244,23 @@ pub async fn orphan_if_unused(c: &mut PgConnection, norm_url: &str) -> Result<()
     Ok(())
 }
 
+/// The purge: orphans older than `$1` days that no pot has, skipping rows somebody holds. The "no pot has it" check
+/// is made again here, at delete time, in the statement itself.
+pub const PURGE_SQL: &str = "delete from kg_repos where id in (
+           select k.id from kg_repos k
+            where k.state = 'orphaned' and k.orphaned_at < now() - make_interval(days => $1::int)
+              and not exists (select 1 from project_repos r where r.norm_url = k.norm_url)
+              for update skip locked)
+         and state = 'orphaned'
+         and not exists (select 1 from project_repos r where r.norm_url = kg_repos.norm_url)";
+
 /// Deletes graphs orphaned for `days` days (cascading to every `kg_*` row). Returns how many.
 pub async fn purge_orphans(db: &sqlx::PgPool, days: i64) -> Result<u64> {
-    let n = sqlx::query(
-        "delete from kg_repos where state = 'orphaned' and orphaned_at < now() - make_interval(days => $1::int)",
-    )
-    .bind(days as i32)
-    .execute(db)
-    .await?
-    .rows_affected();
+    let n = sqlx::query(PURGE_SQL)
+        .bind(days as i32)
+        .execute(db)
+        .await?
+        .rows_affected();
     Ok(n)
 }
 
@@ -197,10 +294,21 @@ mod tests {
     }
 
     #[test]
-    fn a_re_add_clears_the_orphan_mark() {
-        assert!(UPSERT_REPO.contains("on conflict (norm_url)"));
-        assert!(UPSERT_REPO.contains("orphaned_at = null"));
-        assert!(UPSERT_REPO.contains("indexed_sha is null then 'queued' else 'ready'"));
+    fn a_re_add_never_waits_for_a_busy_row() {
+        // existing rows are read, not updated; only an orphan is updated, skipping a row somebody holds
+        assert!(INSERT_REPO.contains("on conflict (norm_url) do nothing"));
+        assert!(!INSERT_REPO.contains("do update"));
+        assert!(UNORPHAN_REPO.contains("for update skip locked"));
+        assert!(UNORPHAN_REPO.contains("orphaned_at = null"));
+        assert!(UNORPHAN_REPO.contains("indexed_sha is null then 'queued' else 'ready'"));
+    }
+
+    #[test]
+    fn the_purge_rechecks_that_no_pot_has_the_repository() {
+        assert!(PURGE_SQL.contains(
+            "not exists (select 1 from project_repos r where r.norm_url = kg_repos.norm_url)"
+        ));
+        assert!(PURGE_SQL.contains("for update skip locked"));
     }
 
     #[test]

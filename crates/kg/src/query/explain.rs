@@ -6,7 +6,7 @@ use super::graph::{self, Resolved, doc_refs};
 use super::{DocRef, Error, SYMBOL_COLS, SYMBOL_FROM, Symbol, SymbolDetail, escape_like};
 use anyhow::Result;
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
@@ -91,7 +91,7 @@ type ModuleRow = (
     Option<String>,
 );
 
-async fn tops(db: &PgPool, repo: Uuid, digest_top: &Value) -> Result<Vec<Symbol>> {
+async fn tops(db: &mut PgConnection, repo: Uuid, digest_top: &Value) -> Result<Vec<Symbol>> {
     let quals: Vec<String> = digest_top
         .as_array()
         .into_iter()
@@ -107,7 +107,7 @@ async fn tops(db: &PgPool, repo: Uuid, digest_top: &Value) -> Result<Vec<Symbol>
     let rows: Vec<Symbol> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(repo)
         .bind(&quals)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     let mut by: HashMap<&str, &Symbol> = HashMap::new();
     for r in &rows {
@@ -121,7 +121,7 @@ async fn tops(db: &PgPool, repo: Uuid, digest_top: &Value) -> Result<Vec<Symbol>
 
 /// The digest's `docs` (`[{qual, heading}]`), then the sections that mention `top`, deduplicated.
 async fn docs_for(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     digest_docs: &Value,
     top: &[Symbol],
@@ -142,7 +142,7 @@ async fn docs_for(
         let rows: Vec<DocRef> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(repo)
             .bind(&quals)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?;
         let order: HashMap<&str, usize> = quals
             .iter()
@@ -168,7 +168,7 @@ async fn docs_for(
     Ok(out)
 }
 
-async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, bool)> {
+async fn children(db: &mut PgConnection, repo: Uuid, dir: &str) -> Result<(Vec<Child>, bool)> {
     let prefix = if dir.is_empty() {
         String::new()
     } else {
@@ -187,7 +187,7 @@ async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, boo
     .bind(&like)
     .bind(prefix.chars().count() as i32 + 1)
     .bind(want)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let files: Vec<(String, i32, i64)> = sqlx::query_as(
         "select f.path, f.lines,
@@ -200,7 +200,7 @@ async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, boo
     .bind(&like)
     .bind(prefix.chars().count() as i32 + 1)
     .bind(want)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let mut out: Vec<Child> = mods
         .into_iter()
@@ -224,14 +224,14 @@ async fn children(db: &PgPool, repo: Uuid, dir: &str) -> Result<(Vec<Child>, boo
     Ok((out, more))
 }
 
-async fn module(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> {
+async fn module(db: &mut PgConnection, repo: Uuid, path: &str) -> Result<Option<Explain>> {
     let row: Option<ModuleRow> = sqlx::query_as(
         "select files, symbols, lines, langs, top, entry, deps, used_by, docs, summary, summary_model
            from kg_modules where repo_id = $1 and path = $2",
     )
     .bind(repo)
     .bind(path)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let Some((
         files,
@@ -276,12 +276,12 @@ async fn module(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> 
     }))
 }
 
-async fn file(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> {
+async fn file(db: &mut PgConnection, repo: Uuid, path: &str) -> Result<Option<Explain>> {
     let row: Option<(i64, String, i32)> =
         sqlx::query_as("select id, language, lines from kg_files where repo_id = $1 and path = $2")
             .bind(repo)
             .bind(path)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?;
     let Some((id, language, lines)) = row else {
         return Ok(None);
@@ -293,13 +293,13 @@ async fn file(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> {
     );
     let top: Vec<Symbol> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(id)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     let symbols: i64 = sqlx::query_scalar(
         "select count(*) from kg_nodes where file_id = $1 and kind not in ('file', 'doc', 'section')",
     )
     .bind(id)
-    .fetch_one(db)
+    .fetch_one(&mut *db)
     .await?;
     let mut mention_targets: Vec<i64> = top.iter().map(|s| s.id).collect();
     // the file itself can be linked to from docs
@@ -308,7 +308,7 @@ async fn file(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> {
     )
     .bind(repo)
     .bind(id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     {
         mention_targets.push(fid);
@@ -337,7 +337,7 @@ async fn file(db: &PgPool, repo: Uuid, path: &str) -> Result<Option<Explain>> {
 /// Explains `target`: a directory (as in `kg_modules`), a file path or a symbol selector (see [`graph::resolve`]);
 /// `None` or `""` is the repository root. An unknown target is [`Error::NotFound`], a selector with several matches
 /// [`Error::Ambiguous`] (with the candidates).
-pub async fn explain(db: &PgPool, repo: Uuid, target: Option<&str>) -> Result<Explain> {
+pub async fn explain(db: &mut PgConnection, repo: Uuid, target: Option<&str>) -> Result<Explain> {
     let t = norm_target(target.unwrap_or(""));
     if let Some(e) = module(db, repo, &t).await? {
         return Ok(e);

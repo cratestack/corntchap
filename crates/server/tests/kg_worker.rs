@@ -402,6 +402,7 @@ async fn the_fixture_is_indexed_end_to_end_with_the_mock_embedder() {
             reason: "manual",
             by: None,
             full_rebuild: true,
+            team: None,
         },
     )
     .await
@@ -600,6 +601,12 @@ async fn a_lapsed_worker_lease_is_requeued() {
         (state.as_str(), worker, attempts, lease),
         ("queued", None, 2, None)
     );
+    assert_eq!(
+        w.count("select count(*) from kg_jobs where lapses = 1")
+            .await,
+        1,
+        "the lapse is counted"
+    );
     assert_eq!(w.repo_state(FIXTURE_NORM).await.0, "queued");
 
     // another worker finishes it
@@ -636,6 +643,132 @@ async fn a_lapsed_worker_lease_is_requeued() {
             .await,
         0
     );
+}
+
+#[tokio::test]
+async fn a_job_whose_lease_lapses_three_times_is_failed_for_good() {
+    let w = world().await;
+    w.add("PAY", FIXTURE_URL).await;
+    sqlx::query(
+        "update kg_jobs set state = 'running', worker = 'dead-1', attempts = 3, lapses = 2, lease_until = now() - interval '1 minute'",
+    )
+    .execute(w.db())
+    .await
+    .unwrap();
+    sqlx::query("update kg_repos set state = 'indexing'")
+        .execute(w.db())
+        .await
+        .unwrap();
+    // the third lapse is not requeued: the job and the repository fail, the pots hear, nothing retries
+    assert_eq!(corntchap::kg::worker::reap_leases(w.db()).await.unwrap(), 0);
+    let (state, lapses, err): (String, i32, Value) =
+        sqlx::query_as("select state, lapses, error from kg_jobs")
+            .fetch_one(w.db())
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), lapses), ("failed", 3));
+    assert_eq!(err["reason"], "gave_up");
+    let (state, err): (String, Value) = sqlx::query_as("select state, error from kg_repos")
+        .fetch_one(w.db())
+        .await
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(err["reason"], "gave_up");
+    let d = w.decisions("PAY", "kg.index_failed").await;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].1, "gave_up");
+    assert_eq!(
+        w.count("select count(*) from kg_jobs where state = 'queued'")
+            .await,
+        0
+    );
+    assert_eq!(w.worker(None).drain().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_index_job_gives_up_after_enough_attempts() {
+    let w = world_with(|c| c.kg.max_files = 2).await;
+    w.add("PAY", FIXTURE_URL).await;
+    // the claim makes this the eighth attempt
+    sqlx::query("update kg_jobs set attempts = 7")
+        .execute(w.db())
+        .await
+        .unwrap();
+    assert_eq!(w.worker(None).drain().await.unwrap(), 1);
+    let err: Value = sqlx::query_scalar("select error from kg_repos")
+        .fetch_one(w.db())
+        .await
+        .unwrap();
+    assert_eq!(err["reason"], "gave_up", "{err}");
+    assert!(
+        err["why"].as_str().unwrap().contains("too_many_files"),
+        "{err}"
+    );
+    assert_eq!(
+        w.count("select count(*) from kg_jobs where state = 'queued'")
+            .await,
+        0,
+        "nothing is retried"
+    );
+    let d = w.decisions("PAY", "kg.index_failed").await;
+    assert_eq!(d[0].1, "gave_up");
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_embed_job_that_cannot_run_is_queued_again_and_never_fails_the_repository() {
+    let dir = std::env::temp_dir().join(format!("kg-embed-fail-{}", Uuid::new_v4()));
+    copy_dir(&fixture_dir(), &dir);
+    let d = dir.clone();
+    let w = world_with(move |c| {
+        c.kg.local_repos.insert(FIXTURE_NORM.to_string(), d);
+    })
+    .await;
+    w.add("PAY", FIXTURE_URL).await;
+    // indexed without an embedding endpoint: every chunk lacks its vector
+    assert_eq!(w.worker(None).drain().await.unwrap(), 1);
+    assert_eq!(w.repo_state(FIXTURE_NORM).await.0, "ready");
+    // the checkout disappears; an embed job is due and cannot read it
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mock = MockEmbed::start().await;
+    sqlx::query(
+        "insert into kg_jobs (repo_id, kind, reason) select id, 'embed', 'retry' from kg_repos",
+    )
+    .execute(w.db())
+    .await
+    .unwrap();
+    assert_eq!(
+        w.worker(Some(embed_at(&mock.base_url)))
+            .drain()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        w.repo_state(FIXTURE_NORM).await.0,
+        "ready",
+        "the snapshot stays readable"
+    );
+    assert!(w.decisions("PAY", "kg.index_failed").await.is_empty());
+    let (state, err): (String, Value) =
+        sqlx::query_as("select state, error from kg_jobs where kind = 'embed'")
+            .fetch_one(w.db())
+            .await
+            .unwrap();
+    assert_eq!(state, "queued");
+    assert_eq!(err["reason"], "embed", "{err}");
 }
 
 #[tokio::test]
@@ -706,6 +839,207 @@ async fn a_repository_no_pot_has_is_orphaned_and_a_re_add_clears_it() {
         );
     }
     common::assert_no_anonymous_events(w.db()).await;
+}
+
+#[tokio::test]
+async fn adding_a_repository_never_waits_for_a_busy_repository_row() {
+    let w = world().await;
+    w.add("PAY", FIXTURE_URL).await;
+    // the first pot's team owns the graph
+    assert_eq!(
+        w.count("select count(*) from kg_repo_teams rt join teams t on t.id = rt.team_id where t.name = 'acme'")
+            .await,
+        1
+    );
+    // a long apply holds the repository's advisory lock and (at its end) its row: neither blocks an add
+    let mut tx = w.db().begin().await.unwrap();
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('kg:apply:' || id::text, 0)) from kg_repos",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("select 1 from kg_repos for update")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        w.add("SHOP", FIXTURE_URL),
+    )
+    .await
+    .expect("add_repo waited for the repository row");
+    tx.rollback().await.unwrap();
+    // the second pot (same team) added no row of its own
+    assert_eq!(w.count("select count(*) from kg_repo_teams").await, 1);
+}
+
+#[tokio::test]
+async fn the_purge_leaves_a_repository_a_pot_has_again() {
+    let w = world().await;
+    w.add("PAY", FIXTURE_URL).await;
+    // marked orphaned a while ago, but a pot has it (a re-add that has not cleared the mark yet)
+    sqlx::query("update kg_repos set state = 'orphaned', orphaned_at = now() - interval '30 days'")
+        .execute(w.db())
+        .await
+        .unwrap();
+    assert_eq!(enqueue::purge_orphans(w.db(), 7).await.unwrap(), 0);
+    assert_eq!(w.count("select count(*) from kg_repos").await, 1);
+    // a re-add brings it back, with the graph's team replaced by the adding pot's
+    w.add("SHOP", FIXTURE_URL).await;
+    assert_eq!(w.repo_state(FIXTURE_NORM).await.0, "queued");
+}
+
+#[tokio::test]
+async fn deleting_a_pot_orphans_the_repositories_nobody_else_has() {
+    let w = world().await;
+    w.add("PAY", FIXTURE_URL).await;
+    w.add("SHOP", FIXTURE_URL).await;
+    for (pot, want) in [("PAY", "queued"), ("SHOP", "orphaned")] {
+        tool(
+            &w.app,
+            &w.alice,
+            "delete_project",
+            json!({"key": pot, "confirm": pot}),
+        )
+        .await;
+        let state: String = sqlx::query_scalar("select state from kg_repos")
+            .fetch_one(w.db())
+            .await
+            .unwrap();
+        // the first deletion leaves a pot with the repository; the second leaves none
+        assert_eq!(state, want, "{pot}");
+    }
+}
+
+/// Another model than the active one gets no vectors and the process refuses to start; `kg-reembed` embeds
+/// everything under the new model, flips it, rebuilds and drops the old index.
+#[tokio::test]
+async fn the_embedding_model_is_switched_by_kg_reembed() {
+    let old = MockEmbed::start().await;
+    let old_cfg = embed_at(&old.base_url);
+    let oc = old_cfg.clone();
+    let w = world_with(move |c| c.kg.embed = Some(oc)).await;
+    w.add("PAY", FIXTURE_URL).await;
+    assert_eq!(w.worker(Some(old_cfg.clone())).drain().await.unwrap(), 1);
+    let (old_id, old_name): (i16, String) =
+        sqlx::query_as("select id, name from kg_models where active")
+            .fetch_one(w.db())
+            .await
+            .unwrap();
+    assert_eq!(old_name, "mock-embed");
+    let chunks = w.count("select count(*) from kg_chunks").await;
+    assert_eq!(
+        w.count(&format!(
+            "select count(*) from kg_chunks where model_id = {old_id}"
+        ))
+        .await,
+        chunks
+    );
+    // the configured model is the active one: the startup check passes
+    corntchap::kg::worker::check_model(&w.app.state)
+        .await
+        .unwrap();
+
+    // the operator configures another model
+    let new = MockEmbed::start().await;
+    let new_cfg = KgEmbed {
+        model: "mock-embed-2".into(),
+        ..embed_at(&new.base_url)
+    };
+    let mut cfg = w.app.state.config.clone();
+    cfg.kg.embed = Some(new_cfg.clone());
+    cfg.kg.local_repos = w.app.state.config.kg.local_repos.clone();
+    let switched = corntchap::state::AppState::new(w.db().clone(), cfg);
+    // the new model is not the active one yet: refused, with the command to run
+    let e = corntchap::kg::worker::check_model(&switched)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("kg-reembed"), "{e}");
+    // and a worker of the new configuration writes no vectors meanwhile (and asks nothing of the endpoint)
+    let before = new.requests().len();
+    let early = Worker::with_embed(switched.clone(), Some(new_cfg.clone()));
+    sqlx::query("insert into kg_jobs (repo_id, reason, full_rebuild) select id, 'manual', true from kg_repos")
+        .execute(w.db())
+        .await
+        .unwrap();
+    assert_eq!(early.drain().await.unwrap(), 1);
+    assert_eq!(
+        new.requests().len(),
+        before,
+        "the active model is not this endpoint's"
+    );
+    assert_eq!(
+        w.count(&format!(
+            "select count(*) from kg_chunks where model_id = {old_id}"
+        ))
+        .await,
+        chunks,
+        "the vectors of the active model are untouched"
+    );
+
+    corntchap::kg::reembed::run(switched.clone()).await.unwrap();
+    let (new_id, name): (i16, String) =
+        sqlx::query_as("select id, name from kg_models where active")
+            .fetch_one(w.db())
+            .await
+            .unwrap();
+    assert_eq!(name, "mock-embed-2");
+    assert_ne!(new_id, old_id);
+    // every chunk carries a vector of the new model, nothing of the old one is left, its index is gone
+    let n = w.count("select count(*) from kg_chunks").await;
+    assert_eq!(
+        w.count(&format!(
+            "select count(*) from kg_chunks where model_id = {new_id} and embedding is not null"
+        ))
+        .await,
+        n
+    );
+    assert_eq!(
+        w.count(&format!(
+            "select count(*) from pg_indexes where indexname = 'kg_chunks_vec_m{old_id}'"
+        ))
+        .await,
+        0
+    );
+    assert_eq!(
+        w.count(&format!(
+            "select count(*) from pg_indexes where indexname = 'kg_chunks_vec_m{new_id}'"
+        ))
+        .await,
+        1
+    );
+    corntchap::kg::worker::check_model(&switched).await.unwrap();
+    // the old configuration is the one refused now
+    assert!(
+        corntchap::kg::worker::check_model(&w.app.state)
+            .await
+            .is_err()
+    );
+    // chunk vectors are keyed by the new model's name: a rebuild finds them all and asks for nothing
+    let before = new.requests().len();
+    sqlx::query("insert into kg_jobs (repo_id, reason, full_rebuild) select id, 'manual', true from kg_repos")
+        .execute(w.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        Worker::with_embed(switched, Some(new_cfg))
+            .drain()
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(new.requests().len(), before);
+    // the command is idempotent
+    let again = corntchap::state::AppState::new(w.db().clone(), {
+        let mut c = w.app.state.config.clone();
+        c.kg.embed = Some(KgEmbed {
+            model: "mock-embed-2".into(),
+            ..embed_at(&new.base_url)
+        });
+        c
+    });
+    corntchap::kg::reembed::run(again).await.unwrap();
 }
 
 #[tokio::test]

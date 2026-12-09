@@ -7,7 +7,7 @@
 //! Errors are `anyhow`; the ones a caller maps to a client error are [`Error`] and can be downcast.
 use anyhow::Result;
 use cratestack_core::{decode_cursor, encode_cursor};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -163,14 +163,17 @@ pub(crate) fn key_text(k: &Keys, n: usize) -> Result<String> {
 pub(crate) const SYMBOL_COLS: &str = "n.id, n.repo_id as repo, n.qual, n.kind, n.name, f.path, n.start_line, n.end_line, n.signature, n.fan_in, n.fan_out, n.rank";
 pub(crate) const SYMBOL_FROM: &str = "kg_nodes n left join kg_files f on f.id = n.file_id";
 
-pub(crate) async fn symbols_by_ids(db: &PgPool, ids: &[i64]) -> Result<HashMap<i64, Symbol>> {
+pub(crate) async fn symbols_by_ids(
+    db: &mut PgConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, Symbol>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
     let sql = format!("select {SYMBOL_COLS} from {SYMBOL_FROM} where n.id = any($1)");
     let rows: Vec<Symbol> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(ids)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     Ok(rows.into_iter().map(|s| (s.id, s)).collect())
 }
@@ -192,6 +195,16 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> (String, bool) {
         Some((i, _)) => (s[..i].to_string(), true),
         None => (s.to_string(), false),
     }
+}
+
+/// A `REPEATABLE READ READ ONLY` transaction: every read of one tool call sees one snapshot, so an apply that commits
+/// in between cannot mix two commits into one answer. Pass `&mut *tx` to the query functions; dropping it ends it.
+pub async fn read_tx(db: &PgPool) -> Result<Transaction<'static, Postgres>> {
+    let mut tx = db.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read read only")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ with remember, updating the existing memory (same key) rather than adding a dupl
 or claim_task returns `pantry` news (memories saved or changed since you last read the pantry), read them \
 before you start; notify=true on remember wakes everyone, only for what cannot wait. Task progress \
 goes in comments, never secrets in the pantry. \
-Each repository of a pot has a code graph of its main branch (`index.sha` in every answer; your branch may differ). Start with code_search (meaning, words and names), then get_symbol, code_neighbors (callers with direction in), file_outline, explain_code; code_path links two symbols. When you understand a module or a symbol, save it with remember about=file:<repo>:<path> or symbol:...; recall about=... reads what others learned there. \
+Each repository of a pot has a code graph of its main branch (`index.sha` in every answer; your branch may differ). Start with code_search (meaning, words and names), then get_symbol, code_neighbors (callers with direction in), file_outline, explain_code; code_path links two symbols. When you understand a module or a symbol, save it with remember about=file:<repo>:<path> or symbol:...; recall about=... reads what others learned there. A repository whose index state is no_access has a private graph that belongs to another team: only a super-admin can share_repo_index it with yours. \
 When a wake prompt names your station (st_...), pass it as `station` to claim_next, claim_task, ask, \
 pass and comment, so leases and answers come back to this very session and people see which of your \
 sessions wrote what. Several sessions can share your cook name: \

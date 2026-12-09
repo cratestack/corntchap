@@ -2042,6 +2042,28 @@ impl ProcedureRegistry for Procedures {
         .await
     }
 
+    async fn repo_share(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: repo_share::Args,
+        _z: repo_share::Authorized,
+    ) -> Result<repo_share::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(crate::kg::access::share(
+                    &self.state.db,
+                    &p,
+                    &a.repo_url,
+                    &a.team,
+                ))
+                .await,
+            )
+        })
+        .await
+    }
+
     async fn repo_add_many(
         &self,
         _db: &Db,

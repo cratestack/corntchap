@@ -19,7 +19,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
@@ -289,20 +290,34 @@ pub fn rrf<T: Clone + Eq + std::hash::Hash>(lists: &[Vec<T>]) -> Vec<(T, f64)> {
     out
 }
 
-/// The graph of a repository (by `norm_url`): its id and whether an index was ever finished (a symbol can only
-/// be checked, or found missing, against a finished one).
-async fn graph_of(c: &mut PgConnection, norm_url: &str) -> Result<Option<(Uuid, bool)>> {
-    Ok(
-        sqlx::query_as("select id, indexed_sha is not null from kg_repos where norm_url = $1")
-            .bind(norm_url)
-            .fetch_optional(c)
-            .await?,
-    )
+/// The graph of a repository (by `norm_url`) that `team` may read: its id and whether an index was ever finished (a
+/// symbol can only be checked, or found missing, against a finished one). A graph the team may not read is None:
+/// nothing about its symbols is revealed through a link.
+async fn graph_of(
+    c: &mut PgConnection,
+    team: Uuid,
+    norm_url: &str,
+) -> Result<Option<(Uuid, bool)>> {
+    let sql = format!(
+        "select k.id, k.indexed_sha is not null from kg_repos k where k.norm_url = $1 and {}",
+        crate::kg::access::readable_sql("k", "$2")
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(norm_url)
+        .bind(team)
+        .fetch_optional(c)
+        .await?)
 }
 
-/// Is `qual` a symbol of the repository's latest index? None while there is no finished index to ask.
-async fn symbol_exists(c: &mut PgConnection, norm_url: &str, qual: &str) -> Result<Option<bool>> {
-    let Some((id, true)) = graph_of(c, norm_url).await? else {
+/// Is `qual` a symbol of the repository's latest index? None while there is no finished index to ask, or the
+/// pot's team may not read it.
+async fn symbol_exists(
+    c: &mut PgConnection,
+    team: Uuid,
+    norm_url: &str,
+    qual: &str,
+) -> Result<Option<bool>> {
+    let Some((id, true)) = graph_of(c, team, norm_url).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -316,9 +331,11 @@ async fn symbol_exists(c: &mut PgConnection, norm_url: &str, qual: &str) -> Resu
     ))
 }
 
-/// Of `(repository norm_url, qual)` pairs, those whose repository has a finished index that lacks the symbol.
+/// Of `(repository norm_url, qual)` pairs, those whose repository has a finished index `team` may read that lacks
+/// the symbol.
 async fn missing_symbols(
     c: &mut PgConnection,
+    team: Uuid,
     pairs: &[(String, String)],
 ) -> Result<HashSet<(String, String)>> {
     if pairs.is_empty() {
@@ -326,15 +343,18 @@ async fn missing_symbols(
     }
     let (urls, quals): (Vec<&str>, Vec<&str>) =
         pairs.iter().map(|(u, q)| (u.as_str(), q.as_str())).unzip();
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let sql = format!(
         "select t.url, t.qual from unnest($1::text[], $2::text[]) as t(url, qual)
-           join kg_repos k on k.norm_url = t.url and k.indexed_sha is not null
+           join kg_repos k on k.norm_url = t.url and k.indexed_sha is not null and {}
           where not exists (select 1 from kg_nodes n where n.repo_id = k.id and n.qual = t.qual)",
-    )
-    .bind(&urls)
-    .bind(&quals)
-    .fetch_all(c)
-    .await?;
+        crate::kg::access::readable_sql("k", "$3")
+    );
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(&urls)
+        .bind(&quals)
+        .bind(team)
+        .fetch_all(c)
+        .await?;
     Ok(rows.into_iter().collect())
 }
 
@@ -364,15 +384,16 @@ pub async fn canonical(db: &PgPool, p: &Principal, project: &str, to: &str) -> R
     let Some(id) = sc.repo else {
         return Ok(to.to_string());
     };
+    let mut c = db.acquire().await?;
     let finished: bool =
         sqlx::query_scalar("select indexed_sha is not null from kg_repos where id = $1")
             .bind(id)
-            .fetch_one(db)
+            .fetch_one(&mut *c)
             .await?;
     if !finished {
         return Ok(to.to_string());
     }
-    match kg::query::resolve(db, id, &qual)
+    match kg::query::resolve(&mut c, id, &qual)
         .await
         .map_err(|e| Error::Internal(format!("{e:#}")))?
     {
@@ -406,73 +427,119 @@ pub async fn canonical_all(
 // Vectors
 // ---------------------------------------------------------------------------------------------------------
 
-/// The embedding endpoint of a deployment and the model rows it registered.
+/// The embedding endpoint of a deployment. Its vectors are written and read under the deployment's ACTIVE model
+/// (`kg_models.active`), and only while the configured endpoint is that model.
 pub struct Vectors {
     embedder: Embedder,
-    name: String,
-    dims: i32,
+    cfg: crate::state::KgEmbed,
 }
 
-type Cache = Mutex<HashMap<String, Arc<(Embedder, i32)>>>;
+type Cache = Mutex<HashMap<String, Embedder>>;
 
 fn cache() -> &'static Cache {
     static C: OnceLock<Cache> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
-/// The vector lane of this server: None without `KG_EMBED_URL`, or while the endpoint cannot be asked for its
-/// dimension (everything then works on words and links only).
+/// How long a failed dimension probe is not tried again.
+const PROBE_BACKOFF: Duration = Duration::from_secs(60);
+
+enum Probe {
+    Dims(i32),
+    FailedAt(Instant),
+}
+
+fn probes() -> &'static Mutex<HashMap<String, Probe>> {
+    static P: OnceLock<Mutex<HashMap<String, Probe>>> = OnceLock::new();
+    P.get_or_init(Default::default)
+}
+
+/// The vector lane of this server: None without `KG_EMBED_URL`. Nothing is asked of the endpoint here (the client
+/// is cached per configuration); the dimension probe, when `KG_EMBED_DIMS` is not set, happens only when a model has
+/// to be registered, with a deadline, and a failed probe is not repeated for 60 s.
 pub async fn vectors(cfg: &KgConfig) -> Option<Vectors> {
     let e = cfg.embed.as_ref()?;
     let key = format!("{}|{}|{:?}|{}", e.url, e.model, e.dims, e.query_prefix);
-    let cached = cache().lock().unwrap().get(&key).cloned();
-    let pair = match cached {
-        Some(p) => p,
-        None => {
-            let embedder = Embedder::new(crate::kg::worker::embed_config(e));
-            let dims = match e.dims {
-                Some(d) => d,
-                None => match embedder.embed(&["dimension probe".to_string()]).await {
-                    Ok(v) => v.first().map(|x| x.len() as i32).unwrap_or(0),
-                    Err(err) => {
-                        tracing::warn!("pantry: the embedding endpoint does not answer: {err}");
-                        return None;
-                    }
-                },
-            };
-            if dims <= 0 {
-                return None;
-            }
-            let p = Arc::new((embedder, dims));
-            cache().lock().unwrap().insert(key, p.clone());
-            p
-        }
-    };
+    let embedder = cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(key)
+        .or_insert_with(|| Embedder::new(crate::kg::worker::embed_config(e)))
+        .clone();
     Some(Vectors {
-        embedder: pair.0.clone(),
-        name: e.model.clone(),
-        dims: pair.1,
+        embedder,
+        cfg: e.clone(),
     })
 }
 
 impl Vectors {
-    /// The model's row in `kg_models`, registered when the worker has not yet.
-    async fn model_id(&self, db: &PgPool) -> Option<i16> {
-        let found: Option<i16> =
-            sqlx::query_scalar("select id from kg_models where name = $1 and dims = $2")
-                .bind(&self.name)
-                .bind(self.dims)
-                .fetch_optional(db)
-                .await
-                .ok()
-                .flatten();
-        if found.is_some() {
-            return found;
+    fn key(&self) -> String {
+        format!("{}|{}", self.cfg.url, self.cfg.model)
+    }
+
+    /// The configured dimension, or the endpoint's (one attempt within the request deadline; a failure is
+    /// remembered for [`PROBE_BACKOFF`], so a dead endpoint costs one probe a minute, not one per request).
+    async fn dims(&self) -> Option<i32> {
+        if let Some(d) = self.cfg.dims {
+            return Some(d);
         }
-        match models::ensure(db, &self.name, self.dims).await {
-            Ok(m) => Some(m.id),
+        let key = self.key();
+        match probes().lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            Some(Probe::Dims(d)) => return Some(*d),
+            Some(Probe::FailedAt(at)) if at.elapsed() < PROBE_BACKOFF => return None,
+            _ => {}
+        }
+        let got = tokio::time::timeout(
+            crate::kg::REQUEST_EMBED_TIMEOUT,
+            self.embedder.embed_once(&["dimension probe".to_string()]),
+        )
+        .await;
+        let out = match got {
+            Ok(Ok(v)) => v.first().map(|x| x.len() as i32).filter(|d| *d > 0),
+            Ok(Err(err)) => {
+                tracing::warn!("pantry: the embedding endpoint does not answer: {err}");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "pantry: the embedding endpoint did not answer the dimension probe in time"
+                );
+                None
+            }
+        };
+        probes().lock().unwrap_or_else(|p| p.into_inner()).insert(
+            key,
+            match out {
+                Some(d) => Probe::Dims(d),
+                None => Probe::FailedAt(Instant::now()),
+            },
+        );
+        out
+    }
+
+    /// The id of the active model when the configured endpoint is it. With `register`, a deployment that has no
+    /// model yet gets this one (it becomes the active one, and its HNSW index is created): only the paths that
+    /// write vectors do that, never a read. None: no vector lane (no model yet, or the configured model is not the
+    /// active one: `corntchap kg-reembed` switches).
+    async fn model_id(&self, db: &PgPool, register: bool) -> Option<i16> {
+        match models::active(db).await {
+            Ok(Some(a)) => crate::kg::worker::matches_active(&self.cfg, &a).then_some(a.id),
+            Ok(None) if register => {
+                let dims = self.dims().await?;
+                match models::ensure(db, &self.cfg.model, dims).await {
+                    Ok(m) => match models::active(db).await {
+                        Ok(Some(a)) if a.id == m.id => Some(a.id),
+                        _ => None,
+                    },
+                    Err(e) => {
+                        tracing::warn!("pantry: registering the embedding model: {e}");
+                        None
+                    }
+                }
+            }
+            Ok(None) => None,
             Err(e) => {
-                tracing::warn!("pantry: registering the embedding model: {e}");
+                tracing::warn!("pantry: reading the active embedding model: {e}");
                 None
             }
         }
@@ -485,53 +552,29 @@ fn vec_text(v: &[f32]) -> String {
     format!("[{}]", body.join(","))
 }
 
-/// Embed the dirty memories of a pot (all when `project` is None; `only` narrows to those ids). Best effort:
-/// an endpoint that is down leaves them dirty. Returns how many were embedded.
-pub async fn embed_dirty(
-    db: &PgPool,
-    v: &Vectors,
-    project: Option<Uuid>,
-    only: Option<&[Uuid]>,
-) -> usize {
-    let Some(model) = v.model_id(db).await else {
-        return 0;
-    };
-    let rows: std::result::Result<
-        Vec<(Uuid, String, String, Vec<String>, String, DateTime<Utc>)>,
-        sqlx::Error,
-    > = sqlx::query_as(
-        "select id, kind, title, tags, body, updated_at from memories
+type Dirty = (Uuid, String, String, Vec<String>, String, DateTime<Utc>);
+
+const DIRTY_SQL: &str = "select id, kind, title, tags, body, updated_at from memories
          where ($1::uuid is null or project_id = $1)
            and ($4::uuid[] is null or id = any($4))
            and (embedded_at is null or embedded_at < updated_at or model_id is distinct from $2)
-         order by updated_at desc limit $3",
-    )
-    .bind(project)
-    .bind(model)
-    .bind(EMBED_BATCH)
-    .bind(only)
-    .fetch_all(db)
-    .await;
-    let Ok(rows) = rows else { return 0 };
-    if rows.is_empty() {
-        return 0;
-    }
-    let inputs: Vec<String> = rows
-        .iter()
-        .map(|(_, kind, title, tags, body, _)| embed_text(kind, title, tags, body))
-        .collect();
-    let vecs = match v.embedder.embed(&inputs).await {
-        Ok(x) if x.len() == rows.len() => x,
-        Ok(_) => return 0,
-        Err(e) => {
-            tracing::warn!("pantry: embedding memories: {e}");
-            return 0;
-        }
-    };
+         order by updated_at limit $3";
+
+/// Stores vectors for memories read as `rows` (a vector None: the endpoint refused that memory; it is marked as
+/// embedded without a vector, so it leaves the dirty set until it is edited). A memory saved again meanwhile (its
+/// `updated_at` moved) stays dirty. Returns how many rows were settled.
+async fn store_vectors(
+    db: &PgPool,
+    model: i16,
+    rows: &[Dirty],
+    vecs: Vec<Option<Vec<f32>>>,
+) -> usize {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let at: Vec<DateTime<Utc>> = rows.iter().map(|r| r.5).collect();
-    let texts: Vec<String> = vecs.iter().map(|x| vec_text(x)).collect();
-    // a memory saved again meanwhile (its updated_at moved) stays dirty
+    let texts: Vec<Option<String>> = vecs
+        .iter()
+        .map(|x| x.as_ref().map(|x| vec_text(x)))
+        .collect();
     let done = sqlx::query(
         "update memories m set embedding = t.e::halfvec, model_id = $2, embedded_at = now()
            from unnest($3::uuid[], $4::text[], $5::timestamptz[]) as t(id, e, u)
@@ -553,6 +596,78 @@ pub async fn embed_dirty(
     }
 }
 
+/// Embed one memory right after it was saved (the request path): one attempt within the request deadline, no
+/// retries. Best effort: an endpoint that is down or slow leaves the memory dirty for the leader's
+/// [`embed_pending`]. Returns whether it was embedded.
+pub async fn embed_saved(db: &PgPool, v: &Vectors, id: Uuid) -> bool {
+    let Some(model) = v.model_id(db, true).await else {
+        return false;
+    };
+    let rows: std::result::Result<Vec<Dirty>, sqlx::Error> = sqlx::query_as(DIRTY_SQL)
+        .bind(None::<Uuid>)
+        .bind(model)
+        .bind(1_i64)
+        .bind(Some(vec![id]))
+        .fetch_all(db)
+        .await;
+    let Ok(rows) = rows else { return false };
+    if rows.is_empty() {
+        return false;
+    }
+    let inputs: Vec<String> = rows
+        .iter()
+        .map(|(_, kind, title, tags, body, _)| embed_text(kind, title, tags, body))
+        .collect();
+    let got = tokio::time::timeout(
+        crate::kg::REQUEST_EMBED_TIMEOUT,
+        v.embedder.embed_once(&inputs),
+    )
+    .await;
+    let vecs = match got {
+        Ok(Ok(x)) if x.len() == rows.len() => x,
+        Ok(Ok(_)) => return false,
+        Ok(Err(e)) => {
+            tracing::debug!("pantry: embedding a saved memory: {e}");
+            return false;
+        }
+        Err(_) => {
+            tracing::debug!("pantry: embedding a saved memory took over the request deadline");
+            return false;
+        }
+    };
+    store_vectors(db, model, &rows, vecs.into_iter().map(Some).collect()).await > 0
+}
+
+/// Embed one batch of dirty memories, oldest first (the leader's path: retries, and an input the endpoint refuses
+/// on its own is settled without a vector instead of blocking the ones behind it). Returns how many were settled;
+/// a transient failure of the endpoint settles none.
+async fn embed_batch(db: &PgPool, v: &Vectors, model: i16) -> usize {
+    let rows: std::result::Result<Vec<Dirty>, sqlx::Error> = sqlx::query_as(DIRTY_SQL)
+        .bind(None::<Uuid>)
+        .bind(model)
+        .bind(EMBED_BATCH)
+        .bind(None::<Vec<Uuid>>)
+        .fetch_all(db)
+        .await;
+    let Ok(rows) = rows else { return 0 };
+    if rows.is_empty() {
+        return 0;
+    }
+    let inputs: Vec<String> = rows
+        .iter()
+        .map(|(_, kind, title, tags, body, _)| embed_text(kind, title, tags, body))
+        .collect();
+    let vecs = match v.embedder.embed_lenient(&inputs).await {
+        Ok(x) if x.len() == rows.len() => x,
+        Ok(_) => return 0,
+        Err(e) => {
+            tracing::warn!("pantry: embedding memories: {e}");
+            return 0;
+        }
+    };
+    store_vectors(db, model, &rows, vecs).await
+}
+
 /// Batches one scheduled run embeds at most (a backlog is worked off over several runs).
 const MAX_BATCHES_PER_RUN: usize = 20;
 
@@ -561,16 +676,20 @@ fn more_to_embed(done: usize) -> bool {
     done as i64 >= EMBED_BATCH
 }
 
-/// Embed the dirty memories of every pot (the scheduled job of the jobs leader, so memories saved over REST or
-/// by `complete` get vectors without waiting for a recall). Nothing happens without `KG_EMBED_URL`, or while the
-/// endpoint is down. Returns how many were embedded.
+/// Embed the dirty memories of every pot (the scheduled job of the jobs leader, the only place memories are embedded
+/// outside a save: memories saved over REST or by `complete` get vectors without waiting for anything, and a model
+/// switch re-embeds them all). Oldest first, so a backlog is worked off in order and every batch settles what it
+/// reads. Nothing happens without `KG_EMBED_URL`, or while the endpoint is down. Returns how many were embedded.
 pub async fn embed_pending(db: &PgPool, cfg: &KgConfig) -> usize {
     let Some(v) = vectors(cfg).await else {
         return 0;
     };
+    let Some(model) = v.model_id(db, true).await else {
+        return 0;
+    };
     let mut total = 0;
     for _ in 0..MAX_BATCHES_PER_RUN {
-        let n = embed_dirty(db, &v, None, None).await;
+        let n = embed_batch(db, &v, model).await;
         total += n;
         if !more_to_embed(n) {
             break;
@@ -590,15 +709,12 @@ async fn vector_lane(
     tags: &[String],
     limit: i64,
 ) -> Vec<(Uuid, Value)> {
-    let Some(model) = v.model_id(db).await else {
+    let Some(model) = v.model_id(db, false).await else {
         return vec![];
     };
-    let q = match v.embedder.query(query).await {
-        Ok(q) => q,
-        Err(e) => {
-            tracing::warn!("pantry: embedding the query: {e}");
-            return vec![];
-        }
+    // one attempt within the request deadline: an endpoint that is down costs the lane, not the answer
+    let Some(q) = crate::kg::embed_query_fast(&v.embedder, query, "pantry").await else {
+        return vec![];
     };
     // `case` keeps a row of another model (another dimension) out of the distance
     let sql = format!(
@@ -718,7 +834,7 @@ pub async fn resolve_with(
         }
         Target::Symbol { repo, qual } => {
             let norm = repo_norm(c, pot, repo).await?;
-            if check_code && symbol_exists(c, &norm, qual).await? == Some(false) {
+            if check_code && symbol_exists(c, pot.team_id, &norm, qual).await? == Some(false) {
                 return invalid(format!(
                     "no symbol {qual:?} in repository {repo}: link a symbol of its code graph (find_symbol or code_search finds ids)"
                 ));
@@ -795,6 +911,13 @@ pub async fn add_link(
         return invalid("a memory cannot link to itself");
     }
     if let Some(to) = r.to_memory {
+        if rel == "supersedes" {
+            // one supersede link at a time per pot: two concurrent ones (A over B, B over A) cannot both pass the check
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended('memory:supersede:' || $1::text, 0))")
+                .bind(pot.id)
+                .execute(&mut *c)
+                .await?;
+        }
         if rel == "supersedes" && supersede_cycle(c, from, to).await? {
             return invalid(
                 "that would make two memories supersede each other: the other one already supersedes this one",
@@ -934,10 +1057,22 @@ fn link_json(e: &EdgeRow, me: Uuid, missing: &HashSet<(String, String)>) -> Valu
     v
 }
 
+/// The team of the pot a memory is in: whose access its code links are checked against.
+async fn memory_team(c: &mut PgConnection, memory: Uuid) -> Result<Uuid> {
+    sqlx::query_scalar(
+        "select pr.team_id from memories m join projects pr on pr.id = m.project_id where m.id = $1",
+    )
+    .bind(memory)
+    .fetch_optional(c)
+    .await?
+    .ok_or_else(|| Error::NotFound("memory not found".into()))
+}
+
 /// `{key, links, linked_from}` of a memory: what it links to, and the memories that link to it.
 pub async fn links_view(c: &mut PgConnection, key: &str, id: Uuid) -> Result<Value> {
     let edges = edges_of(c, &[id]).await?;
-    let missing = missing_symbols(c, &symbol_pairs(&edges)).await?;
+    let team = memory_team(c, id).await?;
+    let missing = missing_symbols(c, team, &symbol_pairs(&edges)).await?;
     let links: Vec<Value> = edges
         .iter()
         .filter(|e| e.memory_id == id)
@@ -1072,24 +1207,20 @@ pub fn covers_near(
         || (matches!(anchor, Anchor::Symbol(_)) && link_symbol.is_some_and(|s| near.contains(s)))
 }
 
-/// Qualified names of the direct callers and callees of a symbol in a repository's latest index; empty when
-/// the repository has no index or the symbol is not in it.
-async fn symbol_neighbours(db: &PgPool, norm_url: &str, qual: &str) -> Vec<String> {
-    let found: Option<(Uuid, bool)> =
-        sqlx::query_as("select id, indexed_sha is not null from kg_repos where norm_url = $1")
-            .bind(norm_url)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
-    let Some((repo, true)) = found else {
+/// Qualified names of the direct callers and callees of a symbol in a repository's latest index that `team` may
+/// read; empty when the repository has no index, the symbol is not in it or the graph is another team's.
+async fn symbol_neighbours(db: &PgPool, team: Uuid, norm_url: &str, qual: &str) -> Vec<String> {
+    let Ok(mut c) = db.acquire().await else {
         return vec![];
     };
-    let Ok(kg::query::Resolved::One(s)) = kg::query::resolve(db, repo, qual).await else {
+    let Ok(Some((repo, true))) = graph_of(&mut c, team, norm_url).await else {
+        return vec![];
+    };
+    let Ok(kg::query::Resolved::One(s)) = kg::query::resolve(&mut c, repo, qual).await else {
         return vec![];
     };
     match kg::query::neighbors(
-        db,
+        &mut c,
         repo,
         s.id,
         kg::query::Dir::Both,
@@ -1143,7 +1274,10 @@ pub async fn about_ids(
             (None, None) => Anchor::Repo,
         };
         let near: HashSet<String> = match &anchor {
-            Anchor::Symbol(q) => symbol_neighbours(db, norm, q).await.into_iter().collect(),
+            Anchor::Symbol(q) => symbol_neighbours(db, pot.team_id, norm, q)
+                .await
+                .into_iter()
+                .collect(),
             _ => HashSet::new(),
         };
         let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
@@ -1490,7 +1624,7 @@ pub async fn neighbors(
             break;
         }
         let edges = edges_of(&mut c, &frontier).await?;
-        let missing = missing_symbols(&mut c, &symbol_pairs(&edges)).await?;
+        let missing = missing_symbols(&mut c, pot.team_id, &symbol_pairs(&edges)).await?;
         let mut next = vec![];
         for e in edges {
             if (!rels.is_empty() && !rels.contains(&e.rel)) || !seen_edges.insert(e.id) {
@@ -1694,13 +1828,17 @@ pub async fn code_auto_links(db: &PgPool, memory: Uuid) -> Result<usize> {
     if mentions.is_empty() {
         return Ok(0);
     }
-    let repos: Vec<(String, Uuid, String)> = sqlx::query_as(
-        "select r.name, k.id, r.norm_url from project_repos r join kg_repos k on k.norm_url = r.norm_url
-          where r.project_id = $1 and k.indexed_sha is not null order by r.seq",
-    )
-    .bind(project)
-    .fetch_all(db)
-    .await?;
+    // only repositories whose graph the pot's team may read are searched for what the text mentions
+    let sql = format!(
+        "select r.name, k.id, r.norm_url from project_repos r join projects pr on pr.id = r.project_id
+           join kg_repos k on k.norm_url = r.norm_url
+          where r.project_id = $1 and k.indexed_sha is not null and {} order by r.seq",
+        crate::kg::access::readable_sql("k", "pr.team_id")
+    );
+    let repos: Vec<(String, Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(project)
+        .fetch_all(db)
+        .await?;
     if repos.is_empty() {
         return Ok(0);
     }

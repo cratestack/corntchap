@@ -7,7 +7,7 @@ use super::{EXCERPT_CHARS, Symbol, escape_like, truncate_chars};
 use crate::model::Model;
 use anyhow::Result;
 use pgvector::HalfVector;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -199,7 +199,12 @@ fn cand(row: (i64, Option<i64>, f32)) -> Cand {
     }
 }
 
-async fn text_lane(db: &PgPool, repos: &[Uuid], q: &str, f: &Filters) -> Result<Vec<Cand>> {
+async fn text_lane(
+    db: &mut PgConnection,
+    repos: &[Uuid],
+    q: &str,
+    f: &Filters,
+) -> Result<Vec<Cand>> {
     // The `terms` part of the index is `simple`, the content part `english`: ask both ways.
     let sql = format!(
         "select c.id, c.node_id, coalesce(n.rank, 0)::real
@@ -218,14 +223,14 @@ async fn text_lane(db: &PgPool, repos: &[Uuid], q: &str, f: &Filters) -> Result<
         .bind(&f.kind)
         .bind(&f.path)
         .bind(q)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     Ok(rows.into_iter().map(cand).collect())
 }
 
 /// Nodes by name; `exact`: `lower(name) = lower(q)` or the qual itself, else trigram similarity.
 async fn name_lane(
-    db: &PgPool,
+    db: &mut PgConnection,
     repos: &[Uuid],
     q: &str,
     f: &Filters,
@@ -258,7 +263,7 @@ async fn name_lane(
         .bind(&f.kind)
         .bind(&f.path)
         .bind(q)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     Ok(rows
         .into_iter()
@@ -271,12 +276,12 @@ async fn name_lane(
 }
 
 /// Embedded chunks per repository, from the stats the indexer writes.
-async fn embedded_counts(db: &PgPool, repos: &[Uuid]) -> Result<Vec<(Uuid, i64)>> {
+async fn embedded_counts(db: &mut PgConnection, repos: &[Uuid]) -> Result<Vec<(Uuid, i64)>> {
     Ok(sqlx::query_as(
         "select id, coalesce((stats->>'embedded')::bigint, 0) from kg_repos where id = any($1) order by id",
     )
     .bind(repos)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?)
 }
 
@@ -284,7 +289,7 @@ async fn embedded_counts(db: &PgPool, repos: &[Uuid]) -> Result<Vec<(Uuid, i64)>
 /// (a materialized CTE filtered by repository first: no recall loss); above, the model's HNSW index with iterative
 /// scan (pgvector 0.8) and a re-sort.
 async fn vector_repo(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     embedded: i64,
     exact_max: i64,
@@ -293,10 +298,13 @@ async fn vector_repo(
     f: &Filters,
 ) -> Result<Vec<(f64, Cand)>> {
     let d = m.dims;
+    // The model id and the dimension are literals so the planner can prove the partial HNSW index
+    // (`where model_id = N`, `embedding::halfvec(d)`) applies: a bind parameter would not.
+    let mid = m.id;
     let scope = SCOPE_SQL;
     let kind = CHUNK_KIND_SQL;
     let path = PATH_SQL;
-    // $1 repo, $2 scope, $3 kind, $4 path, $5 model, $6 query vector
+    // exact: $1 repo, $2 scope, $3 kind, $4 path, $5 model, $6 query vector; index: the same without the model, the vector is $5
     let rows: Vec<(i64, Option<i64>, f32, f64)> = if embedded <= exact_max {
         let sql = format!(
             "with c as materialized (
@@ -316,19 +324,19 @@ async fn vector_repo(
             .bind(&f.path)
             .bind(m.id)
             .bind(q)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?
     } else {
         let sql = format!(
             "select id, node_id, prior, d from (
                select c.id, c.node_id, coalesce(n.rank, 0)::real as prior,
-                      (c.embedding::halfvec({d}) <=> $6::halfvec({d}))::float8 as d
+                      (c.embedding::halfvec({d}) <=> $5::halfvec({d}))::float8 as d
                  from kg_chunks c
                  join kg_files f on f.id = c.file_id
                  left join kg_nodes n on n.id = c.node_id
-                where c.repo_id = $1 and c.model_id = $5 and c.embedding is not null
+                where c.repo_id = $1 and c.model_id = {mid} and c.embedding is not null
                   and {scope} and {kind} and {path}
-                order by c.embedding::halfvec({d}) <=> $6::halfvec({d})
+                order by c.embedding::halfvec({d}) <=> $5::halfvec({d})
                 limit {LANE_ROWS}) t
               order by d, id"
         );
@@ -344,7 +352,6 @@ async fn vector_repo(
             .bind(f.scope)
             .bind(&f.kind)
             .bind(&f.path)
-            .bind(m.id)
             .bind(q)
             .fetch_all(&mut *tx)
             .await?;
@@ -358,7 +365,7 @@ async fn vector_repo(
 }
 
 async fn vector_lane(
-    db: &PgPool,
+    db: &mut PgConnection,
     repos: &[Uuid],
     qvec: &[f32],
     m: &Model,
@@ -384,7 +391,7 @@ async fn vector_lane(
 /// Hybrid search over `repos` (already access-checked). Without `model` or `qvec` (or when the vector's length is not
 /// the model's dimension) the vector lane is skipped and the search is text and names only.
 pub async fn search(
-    db: &PgPool,
+    db: &mut PgConnection,
     repos: &[Uuid],
     a: &SearchArgs,
     qvec: Option<&[f32]>,
@@ -456,7 +463,7 @@ struct ChunkRow {
     content: String,
 }
 
-async fn hydrate(db: &PgPool, fused: Vec<Fused>) -> Result<Vec<Hit>> {
+async fn hydrate(db: &mut PgConnection, fused: Vec<Fused>) -> Result<Vec<Hit>> {
     let chunk_ids: Vec<i64> = fused.iter().filter_map(|f| f.chunk).collect();
     let node_ids: Vec<i64> = fused
         .iter()
@@ -470,7 +477,7 @@ async fn hydrate(db: &PgPool, fused: Vec<Fused>) -> Result<Vec<Hit>> {
            from kg_chunks c join kg_files f on f.id = c.file_id where c.id = any($1)",
     )
     .bind(&chunk_ids)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?
     .into_iter()
     .map(|c| (c.id, c))

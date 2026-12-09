@@ -1746,6 +1746,11 @@ pub async fn delete_project(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+    let repos: Vec<String> =
+        sqlx::query_scalar("select norm_url from project_repos where project_id = $1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
     sqlx::query("delete from events where project_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -1758,6 +1763,10 @@ pub async fn delete_project(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    // a graph no other pot has is orphaned (the cascade took this pot's project_repos rows)
+    for norm in &repos {
+        Box::pin(crate::kg::enqueue::orphan_if_unused(&mut tx, norm)).await?;
+    }
     crate::service::emit(
         &mut tx,
         None,

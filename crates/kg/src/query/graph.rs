@@ -11,7 +11,7 @@ use super::{
 };
 use crate::model::Rel;
 use anyhow::Result;
-use sqlx::PgPool;
+use sqlx::PgConnection;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ const FIND_ORDER: &str = "tier,name,id";
 
 /// Symbols by name: exact (case-insensitive), then prefix, then trigram; `kind` and `path` (prefix) narrow it.
 pub async fn find(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     name: &str,
     kind: Option<&str>,
@@ -100,7 +100,7 @@ pub async fn find(
         .bind(a_name)
         .bind(a_id)
         .bind(page.fetch())
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     let rows = rows
         .into_iter()
@@ -118,14 +118,14 @@ pub async fn find(
 
 // ---- resolve -------------------------------------------------------------------------------------------------------
 
-async fn by_sql(db: &PgPool, repo: Uuid, cond: &str, bind: &str) -> Result<Vec<Symbol>> {
+async fn by_sql(db: &mut PgConnection, repo: Uuid, cond: &str, bind: &str) -> Result<Vec<Symbol>> {
     let sql = format!(
         "select {SYMBOL_COLS} from {SYMBOL_FROM} where n.repo_id = $1 and {cond} order by n.rank desc, n.id limit 21"
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(repo)
         .bind(bind)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?)
 }
 
@@ -149,7 +149,7 @@ fn path_line(sel: &str) -> Option<(&str, i32)> {
 
 /// A selector to a symbol: a `qual`, a codegraph id, `path:line` (the innermost definition at that line) or a bare
 /// name (case-sensitive first, then not).
-pub async fn resolve(db: &PgPool, repo: Uuid, sel: &str) -> Result<Resolved> {
+pub async fn resolve(db: &mut PgConnection, repo: Uuid, sel: &str) -> Result<Resolved> {
     let sel = sel.trim();
     if sel.is_empty() {
         return Ok(Resolved::None);
@@ -170,7 +170,7 @@ pub async fn resolve(db: &PgPool, repo: Uuid, sel: &str) -> Result<Resolved> {
             .bind(repo)
             .bind(p)
             .bind(line)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?;
         if let Some(s) = hit {
             return Ok(Resolved::One(s));
@@ -187,7 +187,7 @@ pub async fn resolve(db: &PgPool, repo: Uuid, sel: &str) -> Result<Resolved> {
 // ---- symbol --------------------------------------------------------------------------------------------------------
 
 async fn related(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     node: i64,
     sql_cond: &str,
@@ -201,13 +201,13 @@ async fn related(
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(repo)
         .bind(node)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?)
 }
 
 /// Doc sections (and doc files) that mention or link to any of `nodes`, at most `limit`, in file order.
 pub(crate) async fn doc_refs(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     nodes: &[i64],
     limit: i64,
@@ -228,7 +228,7 @@ pub(crate) async fn doc_refs(
     let mut v: Vec<DocRef> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(repo)
         .bind(nodes)
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     v.sort_by(|a, b| {
         (&a.section.path, a.section.start_line, a.section.id).cmp(&(
@@ -241,12 +241,12 @@ pub(crate) async fn doc_refs(
 }
 
 /// A node with its container, body, callers, callees, members and the docs that mention it.
-pub async fn symbol(db: &PgPool, repo: Uuid, node: i64) -> Result<SymbolDetail> {
+pub async fn symbol(db: &mut PgConnection, repo: Uuid, node: i64) -> Result<SymbolDetail> {
     let sql = format!("select {SYMBOL_COLS} from {SYMBOL_FROM} where n.repo_id = $1 and n.id = $2");
     let symbol: Symbol = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(repo)
         .bind(node)
-        .fetch_optional(db)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or_else(|| Error::NotFound(format!("no symbol {node}")))?;
     let container = related(
@@ -293,7 +293,7 @@ pub async fn symbol(db: &PgPool, repo: Uuid, node: i64) -> Result<SymbolDetail> 
     )
     .bind(repo)
     .bind(node)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let (body, truncated) = if parts.is_empty() {
         (None, false)
@@ -426,7 +426,7 @@ impl Walk {
 }
 
 async fn fetch_edges(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     frontier: &[i64],
     dir: Dir,
@@ -454,7 +454,7 @@ async fn fetch_edges(
             .bind(repo)
             .bind(frontier)
             .bind(&rels)
-            .fetch_all(db)
+            .fetch_all(&mut *db)
             .await?;
         out.extend(rows.into_iter().filter_map(|(from, to, rel)| {
             Rel::parse(&rel).map(|rel| Edge {
@@ -468,18 +468,18 @@ async fn fetch_edges(
     Ok(out)
 }
 
-async fn require(db: &PgPool, repo: Uuid, node: i64) -> Result<()> {
+async fn require(db: &mut PgConnection, repo: Uuid, node: i64) -> Result<()> {
     let ok: Option<i32> =
         sqlx::query_scalar("select 1 from kg_nodes where repo_id = $1 and id = $2")
             .bind(repo)
             .bind(node)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?;
     ok.map(|_| ())
         .ok_or_else(|| Error::NotFound(format!("no symbol {node}")).into())
 }
 
-async fn hops(db: &PgPool, found: Vec<Found>) -> Result<Vec<Hop>> {
+async fn hops(db: &mut PgConnection, found: Vec<Found>) -> Result<Vec<Hop>> {
     let ids: Vec<i64> = found.iter().map(|f| f.node).collect();
     let syms = symbols_by_ids(db, &ids).await?;
     Ok(found
@@ -500,7 +500,7 @@ async fn hops(db: &PgPool, found: Vec<Found>) -> Result<Vec<Hop>> {
 /// first, then by rank. Every node appears once, at its shallowest depth, so cycles terminate. At most `cap` nodes are
 /// discovered; the flag says the walk was cut.
 pub async fn neighbors(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     node: i64,
     dir: Dir,
@@ -534,7 +534,7 @@ pub async fn neighbors(
 /// depth or the walk hit `cap` explored nodes first.
 #[allow(clippy::too_many_arguments)]
 pub async fn path(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     from: i64,
     to: i64,
@@ -570,7 +570,7 @@ const OUTLINE_ORDER: &str = "start_line,id";
 
 /// The definitions of a file (the sections of a doc) in source order; the file's own node is left out.
 pub async fn outline(
-    db: &PgPool,
+    db: &mut PgConnection,
     repo: Uuid,
     path: &str,
     page: &Paging,
@@ -593,7 +593,7 @@ pub async fn outline(
         .bind(a_line)
         .bind(a_id)
         .bind(page.fetch())
-        .fetch_all(db)
+        .fetch_all(&mut *db)
         .await?;
     let rows = rows
         .into_iter()

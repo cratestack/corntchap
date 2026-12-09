@@ -43,6 +43,11 @@ enum Cmd {
     /// Run only the code-graph indexer (docs/plans/knowledge-graph.md): claims `kg_jobs`, fetches commits and
     /// writes the graph. The server runs the same loop in-process unless `KG_WORKER=off`.
     KgWorker,
+    /// Switch the code graph and the pantry to the embedding model `KG_EMBED_MODEL`/`KG_EMBED_DIMS` name:
+    /// embeds every indexed repository under it, makes it the active model, rebuilds the graphs and drops the old
+    /// model's index. Run it after changing the model; the server and workers refuse to start on a model that is
+    /// not the active one.
+    KgReembed,
 }
 
 fn env(k: &str) -> Option<String> {
@@ -155,9 +160,14 @@ async fn main() -> anyhow::Result<()> {
                 admin::operator_token(&pool, &name, hours.map(|h| h * 3600)).await?
             );
         }
+        Cmd::KgReembed => {
+            let state = AppState::new(pool, cfg);
+            corntchap::kg::reembed::run(state).await?;
+        }
         Cmd::KgWorker => {
             let n = cfg.kg.concurrency;
             let state = AppState::new(pool, cfg);
+            corntchap::kg::worker::check_model(&state).await?;
             tokio::select! {
                 _ = corntchap::kg::worker::run(state, n) => {}
                 _ = next_signal() => tracing::info!("shutting down"),
@@ -185,6 +195,8 @@ async fn main() -> anyhow::Result<()> {
             let inline_kg = (cfg.kg.worker == corntchap::state::KgWorkerMode::Inline)
                 .then_some(cfg.kg.concurrency);
             let state = AppState::new(pool, cfg);
+            // the configured embedding model must be the active one: say so now, not at the first search
+            corntchap::kg::worker::check_model(&state).await?;
             if let Some(n) = inline_kg {
                 tokio::spawn(corntchap::kg::worker::run(state.clone(), n));
             }

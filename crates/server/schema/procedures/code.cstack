@@ -90,3 +90,10 @@ procedure repoIndexPage(project: String, page: CursorPageInput?): CursorPage<Rep
 mutation procedure repoReindex(project: String, repo: String, full: Boolean?): RepoIndexView
   @allow(auth() != null)
   @mcp(tool: "reindex_repo", description: "Queue indexing of a repository's code graph again (owners of the pot's team, super-admins, and cooks acting for them with `manage`). The graph follows pushes and polls by itself: use this after a failure was fixed or when it looks wrong; full rebuilds everything. Answers with the repository's index state.")
+
+/// Let a team's pots read the code graph of a private repository (super-admins only).
+/// @param repo_url The repository's url (any spelling of it) or host/owner/name; some pot must have added it.
+/// @param team The team's name.
+mutation procedure repoShare(repo_url: String, team: String): RepoShareView
+  @allow(auth() != null)
+  @mcp(tool: "share_repo_index", description: "Super-admins only. A repository is indexed once for the whole instance, but a private repository's code graph is readable only by the team of the first pot that added it (a public repository's by every pot that has it). Share it with another team so its pots can search and read it too; a pot of any other team sees its index as no_access. Answers with every team that can read it now.")

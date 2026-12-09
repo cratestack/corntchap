@@ -25,21 +25,35 @@ create table kg_repos (
   state text not null default 'queued' check (state in ('queued','indexing','ready','failed','orphaned')),
   error jsonb,                              -- {reason, why, at, attempts}
   stats jsonb not null default '{}',        -- files, symbols, chunks, edges, embedded, langs, calls_resolved, ...
+  public boolean not null default false,    -- anonymous GET /repos/{owner}/{repo} said private:false at the last index; anyone may read
+  polled_at timestamptz,                    -- the leader's last head poll: the poll rotates through the ready repositories
   orphaned_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 create trigger kg_repos_touch before update on kg_repos for each row execute function touch_updated_at();
+create index kg_repos_poll on kg_repos (polled_at nulls first) where state in ('ready', 'failed');
+
+-- Who may read a private repository's graph: the team of the first pot that added the repository (the add that
+-- caused the fetch) and the teams a super-admin shared it with (share_repo_index). A public repository is
+-- readable by every pot that has it, whatever its team.
+create table kg_repo_teams (
+  repo_id uuid not null references kg_repos(id) on delete cascade,
+  team_id uuid not null references teams(id) on delete cascade,
+  primary key (repo_id, team_id)
+);
+create index kg_repo_teams_team on kg_repo_teams (team_id);
 
 create table kg_jobs (
   id bigint generated always as identity primary key,
   repo_id uuid not null references kg_repos(id) on delete cascade,
-  kind text not null default 'index' check (kind in ('index','embed','summarize')),
+  kind text not null default 'index' check (kind in ('index','embed')),
   sha text,                                 -- null: the branch head when the job starts
   full_rebuild boolean not null default false,
-  reason text not null check (reason in ('repo_added','push','poll','manual','retry','model','migration')),
+  reason text not null check (reason in ('repo_added','push','poll','manual','retry','model','migration')),   -- model: a rebuild after kg-reembed switched the embedding model
   state text not null default 'queued' check (state in ('queued','running','done','failed','skipped')),
   attempts int not null default 0,
+  lapses int not null default 0,            -- times the lease lapsed while running (the leader fails the job at 3)
   run_after timestamptz not null default now(),
   worker text,
   lease_until timestamptz,
@@ -146,8 +160,8 @@ create table kg_modules (
   deps jsonb not null,                      -- [{path, calls}] modules this one calls
   used_by jsonb not null,                   -- [{path, calls}]
   docs jsonb not null,                      -- [{qual, heading}] README / doc sections of or about it
-  digest_sha bytea not null,                -- of the above: a summary is regenerated only when it changes
-  summary text, summary_model text, summary_sha bytea, summarized_at timestamptz,
+  digest_sha bytea not null,                -- of the above
+  summary text, summary_model text, summary_sha bytea, summarized_at timestamptz,   -- reserved: nothing writes a summary yet
   primary key (repo_id, path)
 );
 
@@ -155,3 +169,11 @@ create table kg_modules (
 insert into kg_repos (norm_url, url)
 select distinct on (norm_url) norm_url, url from project_repos order by norm_url, created_at;
 insert into kg_jobs (repo_id, reason) select id, 'migration' from kg_repos;
+-- The team of the first pot that had each repository may read its graph (any other team asks a super-admin to
+-- share it, or the repository turns out public at the first index).
+insert into kg_repo_teams (repo_id, team_id)
+select distinct on (k.id) k.id, p.team_id
+from kg_repos k
+join project_repos r on r.norm_url = k.norm_url
+join projects p on p.id = r.project_id
+order by k.id, r.created_at, r.seq;

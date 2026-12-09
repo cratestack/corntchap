@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Longest section chunk, in chars: longer sections are windowed on line boundaries.
 const SECTION_WINDOW: usize = 4_000;
@@ -37,6 +39,47 @@ pub struct ExtractOptions {
     pub embed_max_chars: usize,
     /// Embedding model name, the first part of `embed_sha`.
     pub model_name: String,
+    /// Most bytes an archive may unpack to, all entries counted (`KG_MAX_UNPACKED_MB`): a small download that
+    /// inflates past it (a gzip bomb) fails instead of filling the disk or the clock.
+    pub max_unpacked_bytes: u64,
+    /// Set by the caller when the job's deadline passes: the extraction stops at the next file and fails.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl ExtractOptions {
+    /// Fails when the caller cancelled the extraction (checked once per file).
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            bail!("the extraction was cancelled (KG_INDEX_TIMEOUT_MIN)");
+        }
+        Ok(())
+    }
+}
+
+/// Reads through a byte budget: past it every read fails, so a decompression bomb stops where it crosses the cap.
+struct Budget<R> {
+    inner: R,
+    left: u64,
+    cap: u64,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n as u64 > self.left {
+            self.left = 0;
+            return Err(std::io::Error::other(format!(
+                "the archive unpacks to more than {} MB (KG_MAX_UNPACKED_MB)",
+                self.cap / (1024 * 1024)
+            )));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 impl Default for ExtractOptions {
@@ -47,6 +90,8 @@ impl Default for ExtractOptions {
             extract_pdfs: false,
             embed_max_chars: 8_000,
             model_name: String::new(),
+            max_unpacked_bytes: 2048 * 1024 * 1024,
+            cancel: None,
         }
     }
 }
@@ -124,11 +169,15 @@ fn indexable(path: &str, extract_pdfs: bool) -> bool {
 /// cannot index are dropped, and more than `max_files` indexable files is an error.
 pub fn read_archive(path: &Path, o: &ExtractOptions) -> Result<Vec<RawInput<'static>>> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut archive =
-        tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
+    let mut archive = tar::Archive::new(Budget {
+        inner: flate2::read::GzDecoder::new(std::io::BufReader::new(file)),
+        left: o.max_unpacked_bytes,
+        cap: o.max_unpacked_bytes,
+    });
     let mut filter = Filter::new(&o.ignore_globs)?;
     let mut out: Vec<RawInput<'static>> = Vec::new();
     for entry in archive.entries().context("reading the archive")? {
+        o.check_cancelled()?;
         let mut entry = entry.context("reading an archive entry")?;
         if !entry.header().entry_type().is_file() {
             continue;
@@ -213,6 +262,7 @@ pub fn snapshot<'a>(
     let mut stats_skipped: BTreeMap<&str, usize> = BTreeMap::new();
     let mut all: Vec<RawInput<'a>> = Vec::new();
     for mut i in inputs {
+        o.check_cancelled()?;
         let Some(p) = normalize(&i.path) else {
             continue;
         };
@@ -228,6 +278,7 @@ pub fn snapshot<'a>(
 
     let mut prepared: Vec<Prepared<'_>> = Vec::new();
     for i in &all {
+        o.check_cancelled()?;
         let path = i.path.to_string();
         let language: Option<String> = if let Some(l) = i.language.as_deref() {
             Some(l.to_string())
@@ -292,6 +343,7 @@ pub fn snapshot<'a>(
             .build(),
     );
     for p in prepared.iter().filter(|p| !p.markdown) {
+        o.check_cancelled()?;
         indexer.push(RawInput {
             path: Cow::Borrowed(&p.path),
             content: Cow::Borrowed(p.bytes),
@@ -303,6 +355,7 @@ pub fn snapshot<'a>(
 
     let mut b = Builder::new(o);
     for p in &prepared {
+        o.check_cancelled()?;
         b.add_file(p);
     }
     b.add_graph(&prepared, out.graph, out.chunks);

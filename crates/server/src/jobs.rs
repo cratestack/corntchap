@@ -143,8 +143,8 @@ async fn run_jobs(state: AppState) {
             }
         }
     };
-    // Memories saved over REST or by `complete` are embedded here (saves over MCP embed at once, recall embeds
-    // what is left before it reads): every 30 s, one replica.
+    // Memories saved over REST or by `complete` are embedded here (saves over MCP embed at once, within a
+    // deadline; a recall never embeds, this does what is left, oldest first): every 30 s, one replica.
     let e = state.clone();
     let embed_memories = async move {
         let mut tick = tokio::time::interval(MEMORY_EMBED_EVERY);

@@ -37,11 +37,20 @@ The code graph needs the `vector` extension and a separate indexer:
   `kubectl cnpg psql corntchap-db -n corntchap -- -d corntchap -c 'create extension if not exists vector'`
   and only then let the new server version start (or roll it after this step).
 - `kg-worker.yaml` is the indexer (same image, `args: ["kg-worker"]`, 1 replica, `emptyDir` work dir). `kustomization.yaml`
-  patches `KG_WORKER=off` onto the server so it does not also index inline.
+  patches `KG_WORKER=off` onto the server so it does not also index inline. **Recommended for any install with large
+  repositories or many pots:** `KG_WORKER=inline` (the default, so a one-binary install still indexes) runs extraction on the
+  API process's own CPU and disk; a separate worker keeps a huge or hostile repository from slowing the API.
 - Embeddings are optional and **off by default**: `embeddings.yaml` (text-embeddings-inference with
   `Qwen/Qwen3-Embedding-0.6B`, Service `tei`) is a commented line in `kustomization.yaml`. To enable: uncomment it,
-  and uncomment the `KG_EMBED_*` env in `kg-worker.yaml` (add `KG_EMBED_URL` to the server too for query embedding, e.g. via
-  another patch). Without `KG_EMBED_URL` search runs without the vector lane.
+  and uncomment the `KG_EMBED_*` env in `kg-worker.yaml`. Add the **same** `KG_EMBED_URL`, `KG_EMBED_MODEL` and
+  `KG_EMBED_DIMS` to the server too (query and memory embedding, e.g. via another patch): the model is required whenever the
+  URL is set, and a server or worker whose model is not the deployment's active one refuses to start. To change the model
+  later, set the new values everywhere and run `corntchap kg-reembed` once (it embeds every repository under the new model
+  first, then switches, rebuilds and drops the old index). Without `KG_EMBED_URL` search runs without the vector lane.
+- **Who reads a repository's graph:** each repository is indexed once for the whole instance, but a private repository's graph
+  is readable only by the team of the first pot that added it (a public one, per an anonymous GitHub lookup at each index, by
+  every pot that has it). Other teams' pots see its index as `no_access`; a super-admin shares it with the MCP tool
+  `share_repo_index(repo_url, team)`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -49,15 +58,16 @@ The code graph needs the `vector` extension and a separate indexer:
 | `KG_WORKER_CONCURRENCY` | `1` | jobs at once per worker |
 | `KG_WORK_DIR` | OS temp dir | where archives are streamed (an `emptyDir` in k8s) |
 | `KG_MAX_ARCHIVE_MB` | `512` | archive size cap |
+| `KG_MAX_UNPACKED_MB` | `2048` | total size an archive may unpack to (a gzip-bomb guard); more fails `too_large` |
 | `KG_MAX_FILES` | `50000` | files indexed per repo |
 | `KG_INDEX_TIMEOUT_MIN` | `30` | per-job timeout |
 | `KG_IGNORE_GLOBS` | - | extra paths to skip |
 | `KG_EXTRACT_PDFS` | `false` | index PDF text |
-| `KG_POLL_MINUTES` | `30` | forge poll interval |
+| `KG_POLL_MINUTES` | `30` | forge poll interval (the leader polls the longest-unpolled repositories, 500 a round) |
 | `KG_ORPHAN_DAYS` | `7` | keep data of removed repos this long |
 | `KG_EXACT_MAX` | `50000` | row cap for exact (non-approximate) vector search |
 | `KG_EMBED_URL` | unset | OpenAI-compatible base, e.g. `http://tei/v1`; unset = no vector lane |
-| `KG_EMBED_MODEL` | - | model name sent to the endpoint |
+| `KG_EMBED_MODEL` | - | model name sent to the endpoint; required with `KG_EMBED_URL`, the same on server and worker |
 | `KG_EMBED_DIMS` | - | sent as `dimensions` when the model allows it |
 | `KG_EMBED_API_KEY_FILE` | unset | file holding an API key, if the endpoint needs one |
 | `KG_EMBED_BATCH` | `32` | texts per request |

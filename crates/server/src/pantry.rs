@@ -253,7 +253,8 @@ pub async fn remember_with(
         tracing::warn!("pantry: linking code mentions of {}: {e}", out["key"]);
     }
     if let Some(v) = opts.vectors {
-        memory_links::embed_dirty(db, v, None, Some(&[id])).await;
+        // one attempt within the request deadline; a failure leaves the memory for the leader's scheduled embedding
+        Box::pin(memory_links::embed_saved(db, v, id)).await;
     }
     if r.notify {
         let what = if created { "new" } else { "updated" };
@@ -757,9 +758,8 @@ pub async fn recall_with(
         Some(a) => Some(memory_links::about_ids(&mut c, db, p, &pr, a).await?),
         None => None,
     };
-    if let Some(v) = o.vectors {
-        memory_links::embed_dirty(db, v, Some(pr.id), None).await;
-    }
+    // Dirty memories are not embedded here: a recall never waits for the endpoint (the leader's scheduled
+    // `embed_pending` does it, and `remember` embeds on save).
     // the lanes read more than `limit`: superseded and filtered-out memories drop out afterwards
     let lane = (limit * 3).clamp(limit, 300);
 

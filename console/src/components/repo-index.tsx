@@ -12,10 +12,11 @@ import { useStoreValue } from "@/lib/use-store-value";
 import { cn } from "@/lib/utils";
 
 /** What the chip shows for one repository's code graph. */
-export type IndexTone = "queued" | "indexing" | "ready" | "novec" | "failed";
+export type IndexTone = "queued" | "indexing" | "ready" | "novec" | "failed" | "denied";
 
 /** The chip's state: a ready index whose chunks have no vectors (the embedding endpoint was down or unset) is its own state. */
 export function indexTone(i: RepoIndexView): IndexTone {
+  if (i.state === "no_access") return "denied";
   if (i.state === "failed") return "failed";
   if (i.state === "indexing") return "indexing";
   if (i.state === "ready") return i.chunks > 0 && i.embedded === 0 ? "novec" : "ready";
@@ -29,6 +30,7 @@ const REASONS: Record<string, string> = {
   too_many_files: "too many files",
   fetch: "fetch failed",
   parse_timeout: "parse timed out",
+  gave_up: "gave up",
   db: "database error",
 };
 const REASON_WHY: Record<string, string> = {
@@ -36,8 +38,9 @@ const REASON_WHY: Record<string, string> = {
   unsupported_host: "Only GitHub repositories are indexed for now.",
   too_large: "The archive is over the size limit.",
   too_many_files: "The repository has more files than the limit.",
-  fetch: "The archive could not be downloaded. It is retried on the next push.",
+  fetch: "The commit or its archive could not be fetched (GitHub unreachable, rate limited, or a broken download). It is retried with a growing wait, then on the next push.",
   parse_timeout: "Reading the code took longer than the time limit.",
+  gave_up: "Indexing failed too many times in a row. It is tried again on the next push, a manual reindex, or once a day.",
   db: "The result could not be saved. It is retried.",
 };
 const reasonText = (i: RepoIndexView) => (i.error_reason ? (REASONS[i.error_reason] ?? i.error_reason) : "error");
@@ -48,6 +51,7 @@ const DOT: Record<IndexTone, string> = {
   ready: "bg-success",
   novec: "bg-corn",
   failed: "bg-destructive",
+  denied: "bg-muted-foreground/50",
 };
 
 const short = (sha?: string | null) => (sha ? sha.slice(0, 7) : null);
@@ -57,6 +61,8 @@ export function indexText(i: RepoIndexView, now: number): string {
   switch (indexTone(i)) {
     case "queued":
       return "queued";
+    case "denied":
+      return "another team's graph";
     case "indexing":
       return i.chunks > 0 ? `indexing ${i.embedded}/${i.chunks}` : "indexing";
     case "failed":
@@ -124,6 +130,11 @@ export function RepoIndexDetails({ index: i, canManage, busy, onReindex }: { ind
           {i.error && <p className="mt-1 break-words font-mono text-[12px] text-muted-foreground">{i.error}</p>}
         </div>
       )}
+      {tone === "denied" && (
+        <p role="note" className="rounded-lg border border-border bg-muted/40 p-3 text-[13px]">
+          This private repository was added first by another team, so its code graph belongs to that team: this pot cannot search or read it. A super-admin can share it with this pot&apos;s team (<span className="font-mono">share_repo_index</span>).
+        </p>
+      )}
       {tone === "novec" && (
         <p className="rounded-lg border border-corn/50 bg-corn/10 p-3 text-[13px]">
           Search works by words and names only: no chunk has a vector yet (no embedding endpoint, or it was down). Reindex once it is back.
@@ -135,7 +146,7 @@ export function RepoIndexDetails({ index: i, canManage, busy, onReindex }: { ind
           {i.queued_sha ? ` (commit ${short(i.queued_sha)})` : ""}. Code search for this repository answers when it is done.
         </p>
       )}
-      {i.state !== "queued" && (
+      {i.state !== "queued" && tone !== "denied" && (
         <dl className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           <Stat label="Files" value={i.files.toLocaleString()} />
           <Stat label="Symbols" value={i.symbols.toLocaleString()} />
@@ -150,7 +161,7 @@ export function RepoIndexDetails({ index: i, canManage, busy, onReindex }: { ind
         </p>
       )}
       {i.shared_pots > 1 && <p className="text-[12.5px] text-muted-foreground">The graph is shared with {plural(i.shared_pots - 1, "other pot")}.</p>}
-      {canManage && (
+      {canManage && tone !== "denied" && (
         <Button onClick={onReindex} disabled={busy || tone === "queued" || tone === "indexing"} className="pointer-coarse:h-11 max-sm:w-full">
           {busy ? <Loader2 className="animate-spin" /> : <RefreshCw />} Reindex
         </Button>

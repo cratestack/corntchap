@@ -125,6 +125,20 @@ impl Embedder {
     /// Embed `inputs` (each cut to `max_chars` characters), in order. Batches of `batch`, at most
     /// `concurrency` requests in flight.
     pub async fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_with(inputs, ATTEMPTS).await
+    }
+
+    /// [`Embedder::embed`] with one attempt and no backoff: for request paths (a claim, a recall, a search) that
+    /// must answer without the endpoint. Callers wrap it in a short timeout too.
+    pub async fn embed_once(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.embed_with(inputs, 1).await
+    }
+
+    async fn embed_with(
+        &self,
+        inputs: &[String],
+        attempts: u32,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
         let cfg = &self.inner.cfg;
         let texts: Vec<String> = inputs.iter().map(|s| truncate(s, cfg.max_chars)).collect();
         let sem = Arc::new(Semaphore::new(cfg.concurrency.max(1)));
@@ -133,7 +147,7 @@ impl Embedder {
             let (inner, sem, chunk) = (self.inner.clone(), sem.clone(), chunk.to_vec());
             set.spawn(async move {
                 let _permit = sem.acquire().await.expect("semaphore open");
-                (n, inner.request(&chunk).await)
+                (n, inner.request(&chunk, attempts).await)
             });
         }
         let mut parts: Vec<Option<Vec<Vec<f32>>>> =
@@ -157,14 +171,57 @@ impl Embedder {
         Ok(parts.into_iter().flatten().flatten().collect())
     }
 
+    /// [`Embedder::embed`] that survives an input the endpoint refuses (a fatal answer): the batch is halved and
+    /// retried until the refused inputs stand alone, and those come back `None` (the others keep their vectors).
+    /// A transient failure (the endpoint is down) is still an error: nothing is learned about the inputs.
+    pub async fn embed_lenient(
+        &self,
+        inputs: &[String],
+    ) -> Result<Vec<Option<Vec<f32>>>, EmbedError> {
+        let mut out: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
+        let mut work: Vec<(usize, usize)> = vec![(0, inputs.len())];
+        while let Some((a, b)) = work.pop() {
+            if a >= b {
+                continue;
+            }
+            match self.embed(&inputs[a..b]).await {
+                Ok(v) if v.len() == b - a => {
+                    for (i, e) in v.into_iter().enumerate() {
+                        out[a + i] = Some(e);
+                    }
+                }
+                Ok(_) | Err(EmbedError::Fatal(_)) => {
+                    if b - a > 1 {
+                        let mid = a + (b - a) / 2;
+                        work.push((mid, b));
+                        work.push((a, mid));
+                    }
+                    // a single refused input stays None
+                }
+                // transient, or a dimension that is wrong for every input: not about one item
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(out)
+    }
+
     /// Embed a search query: `query_prefix` + `q`, cached (1024 entries, 10 minutes).
     pub async fn query(&self, q: &str) -> Result<Vec<f32>, EmbedError> {
+        self.query_with(q, ATTEMPTS).await
+    }
+
+    /// [`Embedder::query`] with one attempt (see [`Embedder::embed_once`]).
+    pub async fn query_once(&self, q: &str) -> Result<Vec<f32>, EmbedError> {
+        self.query_with(q, 1).await
+    }
+
+    async fn query_with(&self, q: &str, attempts: u32) -> Result<Vec<f32>, EmbedError> {
         let key = format!("{}{}", self.inner.cfg.query_prefix, q);
         if let Some(v) = self.inner.cache.lock().unwrap().get(&key) {
             return Ok(v);
         }
         let v = self
-            .embed(std::slice::from_ref(&key))
+            .embed_with(std::slice::from_ref(&key), attempts)
             .await?
             .pop()
             .ok_or_else(|| EmbedError::Fatal("empty embedding response".into()))?;
@@ -174,20 +231,20 @@ impl Embedder {
 }
 
 impl Inner {
-    async fn request(&self, batch: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+    async fn request(&self, batch: &[String], attempts: u32) -> Result<Vec<Vec<f32>>, EmbedError> {
         let mut body = json!({"model": self.cfg.model, "input": batch});
         if let Some(d) = self.cfg.dims {
             body["dimensions"] = d.into();
         }
         let mut last = String::new();
-        for attempt in 0..ATTEMPTS {
+        for attempt in 0..attempts {
             let mut req = self.http.post(&self.url).json(&body);
             if let Some(k) = &self.cfg.api_key {
                 req = req.bearer_auth(k);
             }
             let delay = match req.send().await {
                 Err(e) => {
-                    last = format!("request: {e}");
+                    last = format!("request: {}", e.without_url());
                     BACKOFF * 2u32.pow(attempt)
                 }
                 Ok(r) => {
@@ -217,7 +274,7 @@ impl Inner {
                     }
                 }
             };
-            if attempt + 1 < ATTEMPTS {
+            if attempt + 1 < attempts {
                 tokio::time::sleep(delay).await;
             }
         }

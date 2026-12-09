@@ -797,3 +797,38 @@ fn read_archive_strips_the_top_folder_and_filters() {
     std::fs::remove_file(archive).ok();
     assert!(read_archive(Path::new("/nonexistent/archive.tar.gz"), &opts()).is_err());
 }
+
+#[test]
+fn an_archive_that_unpacks_past_the_cap_fails_and_a_cancelled_extraction_stops() {
+    // a small download that inflates: 4 MB of zeros under a 1 MB cap
+    let zeros = vec![0u8; 4 * 1024 * 1024];
+    let archive = write_archive("acme-bomb-abc123", &[("data/zeros.bin", &zeros)]);
+    let err = read_archive(
+        &archive,
+        &ExtractOptions {
+            max_unpacked_bytes: 1024 * 1024,
+            ..opts()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("KG_MAX_UNPACKED_MB"), "{err:#}");
+    // under a generous cap the same archive reads
+    assert!(read_archive(&archive, &opts()).is_ok());
+
+    // a raised cancel flag stops the archive read and the extraction at the next file
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let o = ExtractOptions {
+        cancel: Some(cancel),
+        ..opts()
+    };
+    let err = read_archive(&archive, &o).unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    let err = snapshot(
+        "abc",
+        load_files().into_iter().map(|(p, b)| RawInput::new(p, b)),
+        &o,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    std::fs::remove_file(archive).ok();
+}
