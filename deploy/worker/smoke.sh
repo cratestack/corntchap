@@ -120,11 +120,12 @@ fi
 ! grep -q 'smoke-smoke-1' "$WORK/decoy.log" || fail "the decoy fire's log names the worker's cook"
 ! grep -q 'opencode at' "$WORK/decoy.log" || fail "the decoy fire tried to reach an OpenCode"
 # the worker's fire is dedicated and its token is out of the agent's reach: OpenCode's user cannot read the relay's files
+# shellcheck disable=SC2016 # the script runs inside the container; only SERVER is spliced in from here
 "$RUNTIME" exec "$NAME" sh -c 'set -e; w=/state/workers/smoke-1
   if setpriv --reuid=10001 --regid=10001 --clear-groups cat "$w/config/credentials.toml" >/dev/null 2>&1; then exit 1; fi
   tok=$(setpriv --reuid=10001 --regid=10001 --clear-groups cat "$w/agent/cook.token")
   # the agent'"'"'s token is bound to the pot: refused on REST
-  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $tok" "'$SERVER'/api/v1/me" || true)
+  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $tok" "'"$SERVER"'/api/v1/me" || true)
   [ "$code" = 401 ] || [ "$code" = 403 ]' || fail "file access of the agent user is wrong (the fire token must not be readable by uid 10001)"
 
 echo; echo "WORKER SMOKE OK"

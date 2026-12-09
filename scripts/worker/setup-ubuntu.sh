@@ -414,6 +414,7 @@ if [ -n "$REPO" ]; then
   as_worker git config --global user.email "worker-$WORKER_ID@localhost"
   if [ -n "$GIT_CRED_FILE" ]; then
     # written by the agent user itself (root never writes into the agent's directories)
+    # shellcheck disable=SC2016 # $HOME expands in the agent user's shell
     runuser -u "$WORKER_USER" -- env HOME="$HOME_DIR" sh -c 'umask 077; cat > "$HOME/.git-credentials"' < "$GIT_CRED_FILE"
   fi
   if [ ! -d "$TARGET_DIR/.git" ]; then

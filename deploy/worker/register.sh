@@ -261,7 +261,7 @@ role_opencode() {
   export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state XDG_CACHE_HOME=$HOME/.cache
   unset CORNTCHAP_CONFIG_DIR CORNTCHAP_POOL_KEY_FILE CORNTCHAP_RELAY_TOKEN CORNTCHAP_TOKEN
   git_setup
-  cd "$WORKER_DIR"
+  cd "$WORKER_DIR" || exit 1
   export OPENCODE_CONFIG=$WORKER_AGENT_DIR/opencode.json
   exec opencode serve --hostname 127.0.0.1 --port "$OPENCODE_PORT"
 }
