@@ -845,14 +845,14 @@ async fn pantry_list(
         limit: q.get("limit").and_then(|v| v.parse().ok()),
     };
     let expand = q.get("expand").is_none_or(|e| e != "false" && e != "0");
-    ok(pantry::recall_hybrid(
+    ok(Box::pin(pantry::recall_hybrid(
         &st.db,
         &st.config.kg,
         &p,
         r,
         q.get("about").cloned(),
         expand,
-    )
+    ))
     .await?)
 }
 fn remember_body(project: String, key: Option<String>, b: &Value) -> Result<pantry::Remember> {
@@ -886,14 +886,14 @@ fn split_list(t: &str) -> Vec<String> {
 }
 /// A save as the MCP `remember` does it: `about` and `supersedes` link, the embedding endpoint embeds.
 async fn save_memory(st: &AppState, p: &Principal, r: pantry::Remember, b: &Value) -> J {
-    ok(pantry::remember_hybrid(
+    ok(Box::pin(pantry::remember_hybrid(
         &st.db,
         &st.config.kg,
         p,
         r,
         about_list(b),
         s(b, "supersedes"),
-    )
+    ))
     .await?)
 }
 async fn pantry_save(

@@ -684,14 +684,14 @@ impl ProcedureRegistry for Procedures {
             limit: a.limit,
         };
         typed(
-            pantry::recall_hybrid(
+            Box::pin(pantry::recall_hybrid(
                 &self.state.db,
                 &self.state.config.kg,
                 &p,
                 r,
                 a.about,
                 a.expand.unwrap_or(true),
-            )
+            ))
             .await,
         )
     }
@@ -705,14 +705,14 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<memory_page::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(
-            pantry::page(
+            Box::pin(pantry::page(
                 &self.state.db,
                 &p,
                 &a.project,
                 a.kind.as_deref(),
                 &csv(&a.tags),
                 &a.page,
-            )
+            ))
             .await
             .map(|(items, next)| crate::paging::page_json(items, next)),
         )
@@ -748,7 +748,7 @@ impl ProcedureRegistry for Procedures {
         _z: memory_get::Authorized,
     ) -> Result<memory_get::Output, CratestackError> {
         let p = principal(ctx)?;
-        typed(pantry::get(&self.state.db, &p, &a.project, &a.key).await)
+        typed(Box::pin(pantry::get(&self.state.db, &p, &a.project, &a.key)).await)
     }
 
     async fn memory_digest(
@@ -789,14 +789,14 @@ impl ProcedureRegistry for Procedures {
             station: a.station,
         };
         typed(
-            pantry::remember_hybrid(
+            Box::pin(pantry::remember_hybrid(
                 &self.state.db,
                 &self.state.config.kg,
                 &p,
                 r,
                 csv(&a.about),
                 a.supersedes,
-            )
+            ))
             .await,
         )
     }
@@ -810,7 +810,7 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<memory_link::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(
-            crate::memory_links::link_memory(
+            Box::pin(crate::memory_links::link_memory(
                 &self.state.db,
                 &p,
                 &a.project,
@@ -818,7 +818,7 @@ impl ProcedureRegistry for Procedures {
                 &a.to,
                 a.rel.as_deref(),
                 a.note.as_deref(),
-            )
+            ))
             .await,
         )
     }
@@ -832,14 +832,14 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<memory_unlink::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(
-            crate::memory_links::unlink_memory(
+            Box::pin(crate::memory_links::unlink_memory(
                 &self.state.db,
                 &p,
                 &a.project,
                 &a.key,
                 &a.to,
                 a.rel.as_deref(),
-            )
+            ))
             .await,
         )
     }
@@ -853,7 +853,7 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<memory_neighbors::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(
-            crate::memory_links::neighbors(
+            Box::pin(crate::memory_links::neighbors(
                 &self.state.db,
                 &p,
                 &a.project,
@@ -861,7 +861,7 @@ impl ProcedureRegistry for Procedures {
                 &csv(&a.rel),
                 a.depth,
                 &a.page.unwrap_or_default(),
-            )
+            ))
             .await
             .map(|(items, next)| crate::paging::page_json(items, next)),
         )
@@ -876,14 +876,14 @@ impl ProcedureRegistry for Procedures {
     ) -> Result<memory_forget::Output, CratestackError> {
         let p = principal(ctx)?;
         typed(
-            pantry::forget(
+            Box::pin(pantry::forget(
                 &self.state.db,
                 &p,
                 &a.project,
                 &a.key,
                 a.notify.unwrap_or(false),
                 a.station,
-            )
+            ))
             .await,
         )
     }

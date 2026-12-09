@@ -530,7 +530,12 @@ pub async fn what_now(
     // reading the briefing is being briefed: an agent back from an absence may claim now
     brief(&mut c, p, &[project_id]).await?;
     // the code graph of the station's repository (of the pot's only one when the station names none)
-    let code = crate::code_tools::what_now_line(&mut c, project_id, st_repo.as_deref()).await?;
+    let code = Box::pin(crate::code_tools::what_now_line(
+        &mut c,
+        project_id,
+        st_repo.as_deref(),
+    ))
+    .await?;
 
     let next = next_step(&Parts {
         pot: &pr.key,
