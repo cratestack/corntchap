@@ -1,0 +1,12 @@
+# context = repository root; the worker image needs only the Cargo workspace and deploy/worker/
+.git
+.github
+.claude
+target
+console
+apps
+docs
+scripts
+node_modules
+.env*
+.venv-mcp*

@@ -1,0 +1,5 @@
+# DL3008: apt packages are not version-pinned; the base image digest pins the distro snapshot instead.
+# DL3016: npm packages are pinned by build args (hadolint cannot see through the variable).
+ignored:
+  - DL3008
+  - DL3016

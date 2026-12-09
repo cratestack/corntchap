@@ -1,0 +1,116 @@
+# corntchap workers on Kubernetes, with the bjw-s app-template chart.
+#   helm upgrade --install worker oci://ghcr.io/bjw-s-labs/helm/app-template --version 5.3.0 \
+#     -n corntchap --create-namespace -f values.yaml \
+#     --set controllers.worker.replicas=3
+# bjw-s app-template 5.3.0: latest stable tag in ghcr.io/bjw-s-labs/helm/app-template (checked 2026-12-09).
+#
+# Secrets to create first (names are the defaults below):
+#   kubectl -n corntchap create secret generic corntchap-worker-pool-key --from-file=pool.key=./pool.key
+#   kubectl -n corntchap create secret generic corntchap-worker-llm --from-file=llm.key=./llm.key
+#   kubectl -n corntchap create secret generic corntchap-worker-git --from-file=git-credentials=./git-credentials   # optional
+#
+# A StatefulSet: the worker id is the pod ordinal (WORKER_ID_FROM=hostname-ordinal). The `mint` init container
+# alone mounts the pool key and runs as root to write the tokens; the worker container runs as uid 10001
+# without it (WORKER_MODE=run). Scaling down leaves dark cooks: `corntchap-cli worker retire`.
+defaultPodOptions:
+  automountServiceAccountToken: false
+  securityContext:
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+
+controllers:
+  worker:
+    type: statefulset
+    replicas: 1
+    statefulset:
+      podManagementPolicy: Parallel
+      volumeClaimTemplates:
+        - name: state
+          mountPath: /state
+          accessMode: ReadWriteOnce
+          size: 1Gi
+        - name: workspace
+          mountPath: /workspace
+          accessMode: ReadWriteOnce
+          size: 20Gi
+    initContainers:
+      mint:
+        image: &image
+          repository: ghcr.io/cratestack/corntchap-worker
+          tag: latest
+          pullPolicy: IfNotPresent
+        env:
+          WORKER_MODE: mint
+          CORNTCHAP_SERVER: https://corntchap.example.com
+          CORNTCHAP_POOL: build
+          CORNTCHAP_POOL_KEY_FILE: /run/secrets/pool/pool.key
+          WORKER_ID_FROM: hostname-ordinal
+          WORKER_RUNTIME: opencode
+          WORKER_LLM_BASE_URL: https://llm.example.com/v1
+          WORKER_LLM_API_KEY_FILE: /run/secrets/llm/llm.key
+          WORKER_MODEL: qwen3-coder
+        securityContext:
+          runAsUser: 0
+          runAsNonRoot: false
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+            add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    containers:
+      worker:
+        image: *image
+        env:
+          WORKER_MODE: run
+          CORNTCHAP_SERVER: https://corntchap.example.com
+          CORNTCHAP_POOL: build
+          WORKER_ID_FROM: hostname-ordinal
+          WORKER_RUNTIME: opencode
+          WORKER_REPO: ""            # https URL of the repository to clone, e.g. https://github.com/acme/app.git
+          WORKER_BRANCH: ""
+          WORKER_GIT_PUSH_URL: ""
+          WORKER_GIT_CREDENTIALS_FILE: /run/secrets/git/git-credentials
+          WORKER_LLM_BASE_URL: https://llm.example.com/v1
+          WORKER_LLM_API_KEY_FILE: /run/secrets/llm/llm.key
+          WORKER_MODEL: qwen3-coder
+        securityContext:
+          runAsUser: 10001
+          runAsGroup: 10001
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 500m, memory: 1Gi}
+          limits: {memory: 4Gi}
+
+persistence:
+  pool-key:   # mounted by the mint init container only
+    type: secret
+    name: corntchap-worker-pool-key
+    defaultMode: 0400
+    advancedMounts:
+      worker:
+        mint:
+          - path: /run/secrets/pool
+            readOnly: true
+  llm:
+    type: secret
+    name: corntchap-worker-llm
+    defaultMode: 0440
+    advancedMounts:
+      worker:
+        mint:
+          - path: /run/secrets/llm
+            readOnly: true
+        worker:
+          - path: /run/secrets/llm
+            readOnly: true
+  git:
+    type: secret
+    name: corntchap-worker-git
+    defaultMode: 0440
+    advancedMounts:
+      worker:
+        worker:
+          - path: /run/secrets/git
+            readOnly: true

@@ -117,6 +117,17 @@ jobs:
     with:
       retention-days: 7
 
+  # the worker image (deploy/worker), built from this tag's source; pushed only after its smoke test passes
+  worker-image:
+    needs: version
+    uses: ./.github/workflows/worker-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: true
+      tag: ${{ inputs.tag || github.ref_name }}
+
   github-release:
     needs: cli
     runs-on: ubuntu-latest

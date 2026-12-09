@@ -1,0 +1,49 @@
+# corntchap workers. Scale with `docker compose up -d --scale worker=3` or deploy.replicas below.
+# Each replica takes a flock slot on the shared /state volume as its worker id (1..WORKER_SLOTS), so use the
+# local volume driver and keep WORKER_SLOTS >= the number of replicas.
+#   CORNTCHAP_SERVER=https://corn.example.com CORNTCHAP_POOL=build \
+#   WORKER_LLM_BASE_URL=https://llm.example.com/v1 WORKER_MODEL=qwen3-coder docker compose up -d
+# Secrets (files next to this one, or set POOL_KEY_FILE / LLM_KEY_FILE / GIT_CREDENTIALS_FILE): pool.key, llm.key, git-credentials.
+name: corntchap-worker
+services:
+  worker:
+    image: ${WORKER_IMAGE:-ghcr.io/cratestack/corntchap-worker:latest}
+    build:
+      context: ../..
+      dockerfile: deploy/worker/Containerfile
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}
+    restart: unless-stopped
+    init: false # the image's entrypoint runs under tini already
+    environment:
+      CORNTCHAP_SERVER: ${CORNTCHAP_SERVER:?set CORNTCHAP_SERVER}
+      CORNTCHAP_POOL: ${CORNTCHAP_POOL:?set CORNTCHAP_POOL}
+      CORNTCHAP_POOL_KEY_FILE: /run/secrets/pool_key
+      WORKER_SLOTS: ${WORKER_SLOTS:-8}
+      WORKER_MODE: all
+      WORKER_RUNTIME: opencode
+      WORKER_REPO: ${WORKER_REPO:-}
+      WORKER_BRANCH: ${WORKER_BRANCH:-}
+      WORKER_GIT_PUSH_URL: ${WORKER_GIT_PUSH_URL:-}
+      WORKER_GIT_CREDENTIALS_FILE: /run/secrets/git_credentials
+      WORKER_LLM_BASE_URL: ${WORKER_LLM_BASE_URL:?set WORKER_LLM_BASE_URL}
+      WORKER_LLM_API_KEY_FILE: /run/secrets/llm_key
+      WORKER_MODEL: ${WORKER_MODEL:?set WORKER_MODEL}
+    secrets: [pool_key, llm_key, git_credentials]
+    volumes:
+      - state:/state
+      - workspace:/workspace
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE] # root only mints and chowns, then drops to uid 10001
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 20s
+secrets:
+  pool_key:
+    file: ${POOL_KEY_FILE:-./pool.key}
+  llm_key:
+    file: ${LLM_KEY_FILE:-./llm.key}
+  git_credentials:
+    file: ${GIT_CREDENTIALS_FILE:-./git-credentials}
+volumes:
+  state:
+  workspace:

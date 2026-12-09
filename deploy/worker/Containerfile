@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+# corntchap worker image: OpenCode + corntchap-cli (built from this checkout) as an unprivileged user.
+# Build from the repository root:  buildah bud -f deploy/worker/Containerfile --ignorefile deploy/worker/Containerfile.dockerignore .
+# (docker/BuildKit picks up deploy/worker/Containerfile.dockerignore by itself).
+#
+# Pins, all re-checked against the registries on 2026-12-09:
+#   rust    1.100.1-trixie  Docker Hub library/rust tag 1.100.1-trixie (rust-toolchain.toml says 1.100)
+#   node    26.14.0-trixie-slim  Docker Hub library/node, latest 26.x current (index digest below)
+#   opencode-ai 1.19.6        registry.npmjs.org/opencode-ai/latest
+#   @openai/codex 0.175.0     registry.npmjs.org/@openai/codex/latest   (optional)
+#   @anthropic-ai/claude-code 2.1.337  registry.npmjs.org/@anthropic-ai/claude-code/latest (optional)
+
+FROM rust:1.100.1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
+# the image's own toolchain, not the rustup channel/targets from rust-toolchain.toml (they would be downloaded)
+ENV RUSTUP_TOOLCHAIN=1.100.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake perl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked -p corntchap-cli \
+ && strip target/release/corntchap-cli \
+ && cp target/release/corntchap-cli /corntchap-cli
+
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389
+ARG OPENCODE_VERSION=1.19.6
+ARG INSTALL_CODEX=0
+ARG CODEX_VERSION=0.175.0
+ARG INSTALL_CLAUDE_CODE=0
+ARG CLAUDE_CODE_VERSION=2.1.337
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git jq tini util-linux openssh-client \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install -g --no-fund --no-audit "opencode-ai@${OPENCODE_VERSION}" \
+ && if [ "$INSTALL_CODEX" = 1 ]; then npm install -g --no-fund --no-audit "@openai/codex@${CODEX_VERSION}"; fi \
+ && if [ "$INSTALL_CLAUDE_CODE" = 1 ]; then npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; fi \
+ && npm cache clean --force
+COPY --from=builder /corntchap-cli /usr/local/bin/corntchap-cli
+
+# uid 10001; /state (identity slots, tokens, OpenCode data) and /workspace are the volumes
+RUN groupadd --gid 10001 worker \
+ && useradd --uid 10001 --gid 10001 --home-dir /state/home --no-create-home --shell /usr/sbin/nologin worker \
+ && mkdir -p /state /workspace /run/worker \
+ && chown 10001:10001 /state /workspace
+COPY deploy/worker/entrypoint.sh deploy/worker/register.sh /usr/local/lib/worker/
+RUN chmod 0755 /usr/local/lib/worker/entrypoint.sh /usr/local/lib/worker/register.sh
+
+ENV WORKER_RUNTIME=opencode \
+    WORKER_MODE=container \
+    HOME=/state/home
+VOLUME ["/state", "/workspace"]
+WORKDIR /workspace
+# starts as root only to mint (the pool key is root-readable); register.sh drops to uid 10001 for everything else
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/lib/worker/entrypoint.sh"]

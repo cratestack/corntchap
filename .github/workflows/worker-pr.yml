@@ -1,0 +1,21 @@
+name: worker-pr
+on:
+  pull_request:
+    paths:
+      - "deploy/worker/**"
+      - "scripts/worker/**"
+      - "crates/**"
+      - "Cargo.lock"
+      - ".github/workflows/worker-image.yml"
+      - ".github/workflows/worker-pr.yml"
+permissions:
+  contents: read
+jobs:
+  worker-image:
+    uses: ./.github/workflows/worker-image.yml
+    # the reusable workflow's build/manifest jobs ask for packages: write (used only when push is true)
+    permissions:
+      contents: read
+      packages: write
+    with:
+      push: false

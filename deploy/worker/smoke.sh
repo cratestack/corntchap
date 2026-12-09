@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# Smoke test of the worker image against a real server + Postgres (what CI runs; see docs/plans/workers.md).
+#   IMAGE=localhost/corntchap-worker:ci BIN_DIR=target/debug deploy/worker/smoke.sh
+# Needs: a Postgres superuser URL (TEST_DATABASE_ADMIN_URL, default postgres://corn:corn@127.0.0.1/postgres,
+# pgvector installed), a built `corntchap` + `corntchap-cli` in BIN_DIR, openssl, curl, jq, and podman (or
+# RUNTIME=docker). The worker runs with host networking so it reaches the server on 127.0.0.1.
+# Checks: the container's fire lights up, its station is bound to that fire, and a task wake reaches only that
+# fire (a decoy fire stays silent).
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+IMAGE=${IMAGE:?set IMAGE to the worker image}
+RUNTIME=${RUNTIME:-podman}
+BIN=${BIN_DIR:-target/debug}
+ADMIN_URL=${TEST_DATABASE_ADMIN_URL:-postgres://corn:corn@127.0.0.1/postgres}
+DB=ct_worker_smoke_$$
+PORT=${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')}
+WORK=$(mktemp -d)
+NAME=ct-worker-smoke-$$
+chmod 0755 "$WORK"
+
+psqlc() { if command -v psql >/dev/null; then psql "$ADMIN_URL" -qc "$1"; else echo "psql is required" >&2; return 1; fi; }
+cleanup() {
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    echo "---- worker log"; "$RUNTIME" logs "$NAME" 2>&1 | tail -n 80 || true
+    echo "---- server log"; tail -n 60 "$WORK/server.log" 2>/dev/null || true
+    echo "---- decoy log"; tail -n 30 "$WORK/decoy.log" 2>/dev/null || true
+  fi
+  "$RUNTIME" rm -f "$NAME" >/dev/null 2>&1 || true
+  [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null || true
+  [ -z "${DECOY_PID:-}" ] || kill "$DECOY_PID" 2>/dev/null || true
+  psqlc "drop database if exists $DB" >/dev/null 2>&1 || true
+  rm -rf "$WORK"
+  exit $rc
+}
+trap cleanup EXIT
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+wait_for() { # wait_for SECONDS DESCRIPTION CMD...
+  local t=$1 d=$2; shift 2
+  for _ in $(seq $((t * 2))); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done
+  fail "timed out waiting for $d"
+}
+
+step "server"
+psqlc "create database $DB"
+export DATABASE_URL="${ADMIN_URL%/*}/$DB" BIND=127.0.0.1:$PORT PUBLIC_URL=http://127.0.0.1:$PORT RUST_LOG=warn
+export CORNTCHAP_NO_BROWSER=1
+SERVER=http://127.0.0.1:$PORT
+CLI=$(cd "$BIN" && pwd)/corntchap-cli
+# the host-side CLI is the admin; the worker has its own config dir inside the container
+export CORNTCHAP_CONFIG_DIR=$WORK/admin-cfg
+"$BIN/corntchap" migrate
+BOOT=$("$BIN/corntchap" init --name octo | sed -n 's/^bootstrap token[^:]*: //p')
+"$BIN/corntchap" serve >"$WORK/server.log" 2>&1 & SERVER_PID=$!
+wait_for 30 "the server" curl -sf "$SERVER/healthz"
+"$CLI" login "$SERVER" --token "$BOOT"
+"$CLI" team add acme
+"$CLI" project add acme PAY Payments
+
+step "pool"   # CONTRACT: worker keygen --out F (writes F and F.pub); worker pool add NAME --pot POT --public-key-file F.pub
+"$CLI" worker keygen --out "$WORK/pool.key"
+"$CLI" worker pool add smoke --team acme --pot PAY --public-key-file "$WORK/pool.key.pub" --max-workers 2
+printf 'smoke-llm-key\n' > "$WORK/llm.key"
+chmod 0644 "$WORK/pool.key" "$WORK/llm.key"   # bind-mounted read-only; root in the container reads them
+
+step "decoy fire (must stay silent)"
+DECOY_TOKEN=$(curl -sf -H "Authorization: Bearer $BOOT" -H 'content-type: application/json' -d '{"name":"decoy"}' "$SERVER/api/v1/relays" | jq -er .token)
+mkdir -p "$WORK/decoy-cfg"
+cat >"$WORK/decoy-agent.sh" <<DECOY
+#!/usr/bin/env bash
+touch "$WORK/decoy-ran"
+cat >/dev/null
+DECOY
+chmod +x "$WORK/decoy-agent.sh"
+cat >"$WORK/decoy-cfg/config.toml" <<TOML
+[[target]]
+agent   = "decoy-agent"
+adapter = "exec"
+command = ["$WORK/decoy-agent.sh"]
+cwd     = "$WORK"
+timeout = "1m"
+TOML
+"$CLI" agent add decoy-agent --kind other --runtime local >/dev/null
+"$CLI" team join acme decoy-agent
+"$CLI" agent wake add decoy-agent --type relay
+CORNTCHAP_CONFIG_DIR=$WORK/decoy-cfg CORNTCHAP_RELAY_TOKEN=$DECOY_TOKEN "$CLI" relay >"$WORK/decoy.log" 2>&1 & DECOY_PID=$!
+
+step "worker container"
+"$RUNTIME" run -d --name "$NAME" --network host \
+  -v "$WORK/pool.key:/run/secrets/pool_key:ro" -v "$WORK/llm.key:/run/secrets/llm_key:ro" \
+  -e CORNTCHAP_SERVER="$SERVER" -e CORNTCHAP_POOL=smoke -e CORNTCHAP_POOL_KEY_FILE=/run/secrets/pool_key \
+  -e WORKER_ID=smoke-1 -e WORKER_LLM_BASE_URL=http://127.0.0.1:9/v1 -e WORKER_LLM_API_KEY_FILE=/run/secrets/llm_key \
+  -e WORKER_MODEL=smoke-model -e OPENCODE_PORT=$((PORT + 1)) \
+  "$IMAGE" >/dev/null
+logs() { "$RUNTIME" logs "$NAME" 2>&1; }
+wait_for 90 "the container's fire to connect" bash -c "'$RUNTIME' logs '$NAME' 2>&1 | grep -q 'connected as fire'"
+FIRE=$(logs | sed -n 's/.*connected as fire \([^ ]*\).*/\1/p' | head -n1)
+[ -n "$FIRE" ] || fail "could not read the fire name from the worker log"
+echo "worker fire: $FIRE"
+
+step "station bound to the fire"
+stations() { "$CLI" station ls --pot PAY --json; }
+wait_for 60 "a station bound to $FIRE" bash -c "'$CLI' station ls --pot PAY --json | jq -e --arg f '$FIRE' 'map(select(.fire == \$f)) | length >= 1'"
+stations | jq -e --arg f "$FIRE" 'map(select(.fire == $f and .fire_lit == true)) | length >= 1' >/dev/null || fail "the fire is not lit"
+
+step "a wake reaches only the worker's fire"
+"$CLI" task add PAY "Smoke task" --item "step one"
+wait_for 60 "the worker to receive the wake" bash -c "'$RUNTIME' logs '$NAME' 2>&1 | grep -qiE 'wake|woke|prompt'"
+sleep 3
+[ ! -e "$WORK/decoy-ran" ] || fail "the decoy fire was woken"
+
+echo; echo "WORKER SMOKE OK"
