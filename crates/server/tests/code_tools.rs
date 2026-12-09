@@ -641,6 +641,147 @@ async fn the_indexed_fixture_is_searched_and_walked() {
     common::assert_no_anonymous_events(&w.app.state.db).await;
 }
 
+async fn symbol_id(w: &World, name: &str) -> String {
+    tool(
+        &w.app,
+        &w.alice,
+        "find_symbol",
+        json!({"project": "PAY", "name": name}),
+    )
+    .await["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Memories and the code graph meet: symbols are checked against the index (selectors become qualified names),
+/// a link to a symbol that left the index is stale, mentions in a memory's text link it, recall about a symbol
+/// finds what is linked to its callers and callees, and `get_symbol` and `explain_code` list the memories.
+#[tokio::test]
+async fn memories_meet_the_code_graph() {
+    let mock = MockEmbed::start().await;
+    let url = mock.base_url.clone();
+    let w = world_with(|c| c.kg.embed = Some(embed_at(&url))).await;
+    w.index_fixture(&mock).await;
+    let t = &w.app;
+    let (total, report) = (symbol_id(&w, "total").await, symbol_id(&w, "report").await);
+
+    // a bare name becomes the symbol's qualified name; a symbol that is not there is refused
+    tool(
+        t,
+        &w.alice,
+        "remember",
+        json!({"project": "PAY", "key": "on-total", "title": "About total", "body": "Totals are unit squares.",
+               "about": "symbol:fixture:total"}),
+    )
+    .await;
+    let l = tool(
+        t,
+        &w.alice,
+        "link_memory",
+        json!({"project": "PAY", "key": "on-total", "to": "symbol:fixture:total"}),
+    )
+    .await;
+    assert_eq!(l["links"].as_array().unwrap().len(), 1, "{l}");
+    assert_eq!(l["links"][0]["symbol"], total, "{l}");
+    assert_eq!(l["links"][0]["stale"], false);
+    let e = w
+        .err(
+            &w.alice,
+            "link_memory",
+            json!({"project": "PAY", "key": "on-total", "to": "symbol:fixture:src/lib.rs::nope"}),
+        )
+        .await;
+    assert!(e.contains("symbol"), "{e}");
+    let e = w
+        .err(
+            &w.alice,
+            "remember",
+            json!({"project": "PAY", "key": "bad", "title": "Bad", "body": "x", "about": "symbol:fixture:no_such_symbol_anywhere"}),
+        )
+        .await;
+    assert!(e.contains("symbol"), "{e}");
+
+    // get_symbol and explain_code list the memories about their code
+    let g = tool(
+        t,
+        &w.alice,
+        "get_symbol",
+        json!({"project": "PAY", "symbol": "total"}),
+    )
+    .await;
+    assert_eq!(g["memories"][0]["key"], "on-total", "{g}");
+    let x = tool(
+        t,
+        &w.alice,
+        "explain_code",
+        json!({"project": "PAY", "target": "total"}),
+    )
+    .await;
+    assert_eq!(x["memories"][0]["key"], "on-total", "{x}");
+    assert_eq!(x["symbol"]["memories"][0]["key"], "on-total", "{x}");
+    let none = tool(
+        t,
+        &w.alice,
+        "get_symbol",
+        json!({"project": "PAY", "symbol": "report"}),
+    )
+    .await;
+    assert_eq!(none["memories"], json!([]), "{none}");
+
+    // recall about a symbol also finds what is linked to its callers and callees
+    let r = tool(
+        t,
+        &w.alice,
+        "recall",
+        json!({"project": "PAY", "about": format!("symbol:fixture:{report}"), "expand": false}),
+    )
+    .await;
+    assert_eq!(r[0]["key"], "on-total", "report calls total: {r}");
+
+    // the text of a memory names code: one symbol, one file
+    tool(
+        t,
+        &w.alice,
+        "remember",
+        json!({"project": "PAY", "key": "mentions", "title": "Mentions",
+               "body": "See `perimeter` in `src/shape.rs`."}),
+    )
+    .await;
+    let n: i64 = sqlx::query_scalar(
+        "select count(*) from memory_links l join memories m on m.id = l.memory_id
+          where m.key = 'mentions' and l.origin = 'auto' and l.rel = 'about' and l.to_repo = $1",
+    )
+    .bind(FIXTURE_NORM)
+    .fetch_one(&w.app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(n, 2);
+
+    // a symbol that leaves the index leaves its links stale
+    sqlx::query("delete from kg_nodes where qual = $1")
+        .bind(&total)
+        .execute(&w.app.state.db)
+        .await
+        .unwrap();
+    let m = tool(
+        t,
+        &w.alice,
+        "get_memory",
+        json!({"project": "PAY", "key": "on-total"}),
+    )
+    .await;
+    assert_eq!(m["links"][0]["stale"], true, "{m}");
+    // and can still be unlinked
+    tool(
+        t,
+        &w.alice,
+        "unlink_memory",
+        json!({"project": "PAY", "key": "on-total", "to": format!("symbol:fixture:{total}")}),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn every_code_tool_has_a_valid_schema() {
     let w = world_with(|_| {}).await;

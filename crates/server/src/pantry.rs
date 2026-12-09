@@ -184,6 +184,54 @@ pub async fn remember(db: &PgPool, p: &Principal, r: Remember) -> Result<Value> 
     remember_with(db, p, r, RememberOpts::default()).await
 }
 
+/// [`remember_with`] as every entry point (MCP and REST) calls it: the deployment's embedding endpoint (when
+/// `KG_EMBED_URL` is set) embeds the memory on save, `about` and `supersedes` link it.
+pub async fn remember_hybrid(
+    db: &PgPool,
+    kg: &crate::state::KgConfig,
+    p: &Principal,
+    r: Remember,
+    about: Vec<String>,
+    supersedes: Option<String>,
+) -> Result<Value> {
+    let vectors = memory_links::vectors(kg).await;
+    remember_with(
+        db,
+        p,
+        r,
+        RememberOpts {
+            about,
+            supersedes,
+            vectors: vectors.as_ref(),
+        },
+    )
+    .await
+}
+
+/// [`recall_with`] as every entry point (MCP and REST) calls it: the vector lane when an embedding endpoint is
+/// configured, `about` anchors, links followed unless `expand` is false.
+pub async fn recall_hybrid(
+    db: &PgPool,
+    kg: &crate::state::KgConfig,
+    p: &Principal,
+    r: Recall,
+    about: Option<String>,
+    expand: bool,
+) -> Result<Value> {
+    let vectors = memory_links::vectors(kg).await;
+    recall_with(
+        db,
+        p,
+        r,
+        RecallOpts {
+            about,
+            expand,
+            vectors: vectors.as_ref(),
+        },
+    )
+    .await
+}
+
 /// [`remember`] with links and a vector lane.
 pub async fn remember_with(
     db: &PgPool,
@@ -191,9 +239,19 @@ pub async fn remember_with(
     r: Remember,
     opts: RememberOpts<'_>,
 ) -> Result<Value> {
+    // symbol selectors become qualified names (and unknown symbols are refused) before anything is written
+    let opts = RememberOpts {
+        about: memory_links::canonical_all(db, p, &r.project, &opts.about).await?,
+        supersedes: opts.supersedes.clone(),
+        vectors: opts.vectors,
+    };
     let mut tx = db.begin().await?;
     let (out, created, pr_key, id) = remember_tx(&mut tx, p, &r, &opts).await?;
     tx.commit().await?;
+    // code the text mentions (best effort: needs the code graph, which lives outside this transaction)
+    if let Err(e) = memory_links::code_auto_links(db, id).await {
+        tracing::warn!("pantry: linking code mentions of {}: {e}", out["key"]);
+    }
     if let Some(v) = opts.vectors {
         memory_links::embed_dirty(db, v, None, Some(&[id])).await;
     }
@@ -516,6 +574,89 @@ pub async fn relevant(
         .collect())
 }
 
+/// What a claim looks for by meaning: the task's title and the start of its body.
+pub fn task_query(title: &str, body: &str) -> String {
+    let body: String = body.trim().chars().take(400).collect();
+    format!("{}\n{body}", title.trim()).trim().to_string()
+}
+
+/// A memory as a claim lists it (`{key, title, kind, excerpt}`) from its recall JSON.
+fn relevant_shape(m: &Value) -> Value {
+    let body = m["body"].as_str().unwrap_or("");
+    let excerpt = if body.chars().count() > RELEVANT_EXCERPT {
+        let cut: String = body.chars().take(RELEVANT_EXCERPT).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        body.to_string()
+    };
+    json!({"key": m["key"], "title": m["title"], "kind": m["kind"], "excerpt": excerpt})
+}
+
+/// The claim's memories: the deterministic list and the vector lane fused by rank (reciprocal rank fusion over
+/// keys), at most `n`.
+pub fn fuse_relevant(base: Vec<Value>, vector: Vec<Value>, n: usize) -> Vec<Value> {
+    let key = |m: &Value| m["key"].as_str().unwrap_or_default().to_string();
+    let lists = [
+        base.iter().map(key).collect::<Vec<_>>(),
+        vector.iter().map(key).collect::<Vec<_>>(),
+    ];
+    let mut by: HashMap<String, Value> = HashMap::new();
+    for m in base.into_iter().chain(vector) {
+        by.entry(key(&m)).or_insert(m);
+    }
+    memory_links::rrf(&lists)
+        .into_iter()
+        .filter_map(|(k, _)| by.remove(&k))
+        .take(n)
+        .collect()
+}
+
+/// Adds the vector lane to a claim's memories (`base`, from [`relevant`]) when an embedding endpoint is
+/// configured: the pot's memories closest in meaning to `query` (the task), fused with `base`. Best effort and
+/// outside the claim's transaction: any failure leaves `base` as it was.
+pub async fn add_vector_lane(
+    db: &PgPool,
+    kg: &crate::state::KgConfig,
+    project: Uuid,
+    query: &str,
+    base: Vec<Value>,
+) -> Vec<Value> {
+    if query.trim().is_empty() {
+        return base;
+    }
+    let Some(v) = memory_links::vectors(kg).await else {
+        return base;
+    };
+    let Ok(mut c) = db.acquire().await else {
+        return base;
+    };
+    let hits =
+        memory_links::vector_hits(&mut c, db, &v, project, query, None, &[], RELEVANT * 3).await;
+    if hits.is_empty() {
+        return base;
+    }
+    let ids: Vec<Uuid> = hits.iter().map(|h| h.0).collect();
+    // a superseded memory gives way, as in recall
+    let replaced = memory_links::successors(&mut c, &ids)
+        .await
+        .unwrap_or_default();
+    let vector: Vec<Value> = hits
+        .iter()
+        .filter(|(id, _)| !replaced.contains_key(id))
+        .map(|(_, m)| relevant_shape(m))
+        .collect();
+    let fused = fuse_relevant(base.clone(), vector, RELEVANT as usize);
+    let known: HashSet<&str> = base.iter().filter_map(|m| m["key"].as_str()).collect();
+    let added: Vec<String> = fused
+        .iter()
+        .filter_map(|m| m["key"].as_str())
+        .filter(|k| !known.contains(k))
+        .map(String::from)
+        .collect();
+    let _ = bump_uses(&mut c, project, &added).await;
+    fused
+}
+
 /// Memories that were handed to a reader (a claim, recall, the digest, get_memory) were used: they
 /// earn their place, and are not forget candidates.
 async fn bump_uses(c: &mut PgConnection, project: Uuid, keys: &[String]) -> Result<()> {
@@ -613,7 +754,7 @@ pub async fn recall_with(
     let pr = project_by_key(&mut c, p, &r.project.to_uppercase()).await?;
     mark_read(&mut c, p.id, pr.id).await?;
     let about = match o.about.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        Some(a) => Some(memory_links::about_ids(&mut c, p, &pr, a).await?),
+        Some(a) => Some(memory_links::about_ids(&mut c, db, p, &pr, a).await?),
         None => None,
     };
     if let Some(v) = o.vectors {
@@ -1051,7 +1192,40 @@ fn heading(kind: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::*;
+
+    fn m(key: &str) -> Value {
+        json!({"key": key, "title": key, "kind": "note", "body": "b"})
+    }
+
+    #[test]
+    fn a_claim_looks_for_the_task_by_title_and_start_of_body() {
+        assert_eq!(task_query(" Fix retries ", " body "), "Fix retries\nbody");
+        assert_eq!(task_query("Only title", ""), "Only title");
+        let long = "x".repeat(1000);
+        assert_eq!(task_query("T", &long).chars().count(), 2 + 400);
+    }
+
+    #[test]
+    fn the_vector_lane_joins_the_claims_memories_by_rank() {
+        let base = vec![m("a"), m("b"), m("c")];
+        // d only by meaning, b by both: b rises, d is added, the list stays at n
+        let fused = fuse_relevant(base.clone(), vec![m("d"), m("b")], 4);
+        let keys: Vec<&str> = fused.iter().map(|v| v["key"].as_str().unwrap()).collect();
+        assert_eq!(keys[0], "b");
+        assert_eq!(keys.len(), 4);
+        assert!(keys.contains(&"d") && keys.contains(&"a"));
+        // an empty lane changes nothing
+        let same = fuse_relevant(base.clone(), vec![], 5);
+        assert_eq!(same, base);
+        // memories of the lane look like the rest of the list
+        let shaped = relevant_shape(
+            &json!({"key": "k", "title": "T", "kind": "gotcha", "body": "x".repeat(500)}),
+        );
+        assert_eq!(shaped["kind"], "gotcha");
+        assert!(shaped["excerpt"].as_str().unwrap().ends_with('…'));
+        assert!(shaped.get("body").is_none());
+    }
 
     #[test]
     fn slugs() {

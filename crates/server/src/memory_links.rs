@@ -11,9 +11,11 @@
 //!   another model. Dirty memories are embedded when they are saved and before a recall of their pot. Per-pot
 //!   sets are small: exact cosine, no index.
 //!
-//! STUB (chunk C6): code links are not validated against the code graph. `to_symbol` stores the qualified name
-//! as given and `stale` is only true for a link whose repository is no longer in the pot. C6's `kg/access.rs`
-//! resolves symbols (and a symbol's neighbours for code-anchored recall); see [`symbol_exists`].
+//! Code links are checked against the code graph (`kg_nodes.qual` of the repository's latest index): a symbol
+//! that is not there cannot be linked (a selector such as a bare name is first made a qualified name with
+//! `kg::query::resolve`, see [`canonical`]), and a link whose symbol left the index reads `stale`. Mentions of
+//! code in a memory's text become `about` links of origin `auto` ([`code_auto_links`]), and recall about a
+//! symbol also finds what is linked to its callers and callees.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -213,7 +215,7 @@ pub enum Anchor {
 
 /// Does a code link (`path` and `symbol` as stored, both empty for the repository itself) answer an anchor?
 /// A path answers links to that path, to a directory above or below it, and to symbols in it. A symbol answers
-/// links to it and to its file or a directory above. (A symbol's neighbours join in with C6.)
+/// links to it and to its file or a directory above. ([`covers_near`] adds links about its callers and callees.)
 pub fn covers(anchor: &Anchor, link_path: Option<&str>, link_symbol: Option<&str>) -> bool {
     match anchor {
         Anchor::Repo => true,
@@ -264,27 +266,140 @@ pub fn backticked_keys(text: &str) -> Vec<String> {
     out
 }
 
-/// Reciprocal rank fusion of ranked lists of ids: `sum 1 / (60 + rank)`, best first, ties by first appearance.
-pub fn rrf(lists: &[Vec<Uuid>]) -> Vec<(Uuid, f64)> {
-    let mut score: HashMap<Uuid, f64> = HashMap::new();
-    let mut first: Vec<Uuid> = vec![];
+/// Reciprocal rank fusion of ranked lists: `sum 1 / (60 + rank)`, best first, ties by first appearance.
+pub fn rrf<T: Clone + Eq + std::hash::Hash>(lists: &[Vec<T>]) -> Vec<(T, f64)> {
+    let mut score: HashMap<T, f64> = HashMap::new();
+    let mut first: Vec<T> = vec![];
     for l in lists {
         for (rank, id) in l.iter().enumerate() {
             if !score.contains_key(id) {
-                first.push(*id);
+                first.push(id.clone());
             }
-            *score.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            *score.entry(id.clone()).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
-    let mut out: Vec<(Uuid, f64)> = first.into_iter().map(|id| (id, score[&id])).collect();
+    let mut out: Vec<(T, f64)> = first
+        .into_iter()
+        .map(|id| {
+            let s = score[&id];
+            (id, s)
+        })
+        .collect();
     out.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     out
 }
 
-/// STUB (C6): whether `qual` is a symbol of the repository's latest snapshot. Until `kg/access.rs` exists
-/// every symbol link is taken as it was given and never reported stale.
-pub fn symbol_exists(_repo_norm_url: &str, _qual: &str) -> Option<bool> {
-    None
+/// The graph of a repository (by `norm_url`): its id and whether an index was ever finished (a symbol can only
+/// be checked, or found missing, against a finished one).
+async fn graph_of(c: &mut PgConnection, norm_url: &str) -> Result<Option<(Uuid, bool)>> {
+    Ok(
+        sqlx::query_as("select id, indexed_sha is not null from kg_repos where norm_url = $1")
+            .bind(norm_url)
+            .fetch_optional(c)
+            .await?,
+    )
+}
+
+/// Is `qual` a symbol of the repository's latest index? None while there is no finished index to ask.
+async fn symbol_exists(c: &mut PgConnection, norm_url: &str, qual: &str) -> Result<Option<bool>> {
+    let Some((id, true)) = graph_of(c, norm_url).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        sqlx::query_scalar(
+            "select exists (select 1 from kg_nodes where repo_id = $1 and qual = $2)",
+        )
+        .bind(id)
+        .bind(qual)
+        .fetch_one(c)
+        .await?,
+    ))
+}
+
+/// Of `(repository norm_url, qual)` pairs, those whose repository has a finished index that lacks the symbol.
+async fn missing_symbols(
+    c: &mut PgConnection,
+    pairs: &[(String, String)],
+) -> Result<HashSet<(String, String)>> {
+    if pairs.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (urls, quals): (Vec<&str>, Vec<&str>) =
+        pairs.iter().map(|(u, q)| (u.as_str(), q.as_str())).unzip();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "select t.url, t.qual from unnest($1::text[], $2::text[]) as t(url, qual)
+           join kg_repos k on k.norm_url = t.url and k.indexed_sha is not null
+          where not exists (select 1 from kg_nodes n where n.repo_id = k.id and n.qual = t.qual)",
+    )
+    .bind(&urls)
+    .bind(&quals)
+    .fetch_all(c)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The symbols the edges link to, as `missing_symbols` takes them.
+fn symbol_pairs(edges: &[EdgeRow]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = edges
+        .iter()
+        .filter(|e| e.alias.is_some())
+        .filter_map(|e| Some((e.to_repo.clone()?, e.to_symbol.clone()?)))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A `to` argument with a symbol selector (a bare name, `path:line`, a qualified name) turned into the
+/// symbol's qualified name by the code graph, so links hold stable ids. Anything else, and a symbol of a
+/// repository that has no finished index yet, passes unchanged. A name that fits several symbols is refused
+/// with the candidates, one that fits none is not found.
+pub async fn canonical(db: &PgPool, p: &Principal, project: &str, to: &str) -> Result<String> {
+    let Target::Symbol { repo, qual } = parse_target(to)? else {
+        return Ok(to.to_string());
+    };
+    let mut c = db.acquire().await?;
+    let sc = crate::kg::access::scope(&mut c, p, project, Some(&repo)).await?;
+    drop(c);
+    let Some(id) = sc.repo else {
+        return Ok(to.to_string());
+    };
+    let finished: bool =
+        sqlx::query_scalar("select indexed_sha is not null from kg_repos where id = $1")
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    if !finished {
+        return Ok(to.to_string());
+    }
+    match kg::query::resolve(db, id, &qual)
+        .await
+        .map_err(|e| Error::Internal(format!("{e:#}")))?
+    {
+        kg::query::Resolved::One(s) => Ok(format!("symbol:{}:{}", sc.alias, s.qual)),
+        kg::query::Resolved::Many(c) => Err(Error::Invalid(format!(
+            "{qual:?} {}",
+            crate::code_tools::ambiguous_text(&c)
+        ))),
+        kg::query::Resolved::None => Err(Error::NotFound(format!(
+            "no symbol {qual:?} in repository {} (find_symbol or code_search finds ids)",
+            sc.alias
+        ))),
+    }
+}
+
+/// [`canonical`] for each `to`.
+pub async fn canonical_all(
+    db: &PgPool,
+    p: &Principal,
+    project: &str,
+    to: &[String],
+) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(to.len());
+    for t in to {
+        out.push(canonical(db, p, project, t).await?);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -438,6 +553,32 @@ pub async fn embed_dirty(
     }
 }
 
+/// Batches one scheduled run embeds at most (a backlog is worked off over several runs).
+const MAX_BATCHES_PER_RUN: usize = 20;
+
+/// A batch that was full may have left more dirty memories behind.
+fn more_to_embed(done: usize) -> bool {
+    done as i64 >= EMBED_BATCH
+}
+
+/// Embed the dirty memories of every pot (the scheduled job of the jobs leader, so memories saved over REST or
+/// by `complete` get vectors without waiting for a recall). Nothing happens without `KG_EMBED_URL`, or while the
+/// endpoint is down. Returns how many were embedded.
+pub async fn embed_pending(db: &PgPool, cfg: &KgConfig) -> usize {
+    let Some(v) = vectors(cfg).await else {
+        return 0;
+    };
+    let mut total = 0;
+    for _ in 0..MAX_BATCHES_PER_RUN {
+        let n = embed_dirty(db, &v, None, None).await;
+        total += n;
+        if !more_to_embed(n) {
+            break;
+        }
+    }
+    total
+}
+
 /// The vector lane of a recall: the pot's memories closest to the query, best first.
 async fn vector_lane(
     c: &mut PgConnection,
@@ -536,13 +677,26 @@ async fn memory_id(c: &mut PgConnection, pot: &ProjectRow, key: &str) -> Result<
         .ok_or_else(|| Error::NotFound(format!("no memory {key} in {}", pot.key)))
 }
 
-/// Look a target up. Memories, tasks and repositories must belong to the pot (a memory in pot A is never
-/// linked to pot B's things); symbols are taken as given (STUB, C6).
+/// Look a target up for a new link: [`resolve_with`], with a symbol checked against the code graph.
 pub async fn resolve(
     c: &mut PgConnection,
     p: &Principal,
     pot: &ProjectRow,
     t: &Target,
+) -> Result<Resolved> {
+    resolve_with(c, p, pot, t, true).await
+}
+
+/// Look a target up. Memories, tasks and repositories must belong to the pot (a memory in pot A is never
+/// linked to pot B's things). With `check_code` a symbol must be in the repository's latest index (while the
+/// repository has none, it is taken as given); reading and removing links do not check, they must still find
+/// a link whose symbol has gone.
+pub async fn resolve_with(
+    c: &mut PgConnection,
+    p: &Principal,
+    pot: &ProjectRow,
+    t: &Target,
+    check_code: bool,
 ) -> Result<Resolved> {
     let mut r = Resolved::default();
     match t {
@@ -563,7 +717,13 @@ pub async fn resolve(
             r.to_path = Some(path.clone());
         }
         Target::Symbol { repo, qual } => {
-            r.to_repo = Some(repo_norm(c, pot, repo).await?);
+            let norm = repo_norm(c, pot, repo).await?;
+            if check_code && symbol_exists(c, &norm, qual).await? == Some(false) {
+                return invalid(format!(
+                    "no symbol {qual:?} in repository {repo}: link a symbol of its code graph (find_symbol or code_search finds ids)"
+                ));
+            }
+            r.to_repo = Some(norm);
             r.to_symbol = Some(qual.clone());
         }
     }
@@ -701,8 +861,9 @@ async fn edges_of(c: &mut PgConnection, ids: &[Uuid]) -> Result<Vec<EdgeRow>> {
         .await?)
 }
 
-/// The JSON of one link as seen from `me` (`direction` out: me links to it; in: it links to me).
-fn link_json(e: &EdgeRow, me: Uuid) -> Value {
+/// The JSON of one link as seen from `me` (`direction` out: me links to it; in: it links to me). `missing`:
+/// the `(norm_url, qual)` symbols that left their repository's index.
+fn link_json(e: &EdgeRow, me: Uuid, missing: &HashSet<(String, String)>) -> Value {
     let outgoing = e.memory_id == me;
     let mut v = json!({
         "id": e.id.to_string(),
@@ -763,11 +924,11 @@ fn link_json(e: &EdgeRow, me: Uuid) -> Value {
             _ => unreachable!(),
         };
         o.insert("to".into(), json!(to));
-        // the repository left the pot; a symbol that left the index is for C6 to find (symbol_exists)
+        // the repository left the pot, or the symbol left its latest index
         let stale = e.alias.is_none()
             || e.to_symbol
                 .as_deref()
-                .is_some_and(|q| symbol_exists(norm, q) == Some(false));
+                .is_some_and(|q| missing.contains(&(norm.clone(), q.to_string())));
         o.insert("stale".into(), json!(stale));
     }
     v
@@ -776,15 +937,16 @@ fn link_json(e: &EdgeRow, me: Uuid) -> Value {
 /// `{key, links, linked_from}` of a memory: what it links to, and the memories that link to it.
 pub async fn links_view(c: &mut PgConnection, key: &str, id: Uuid) -> Result<Value> {
     let edges = edges_of(c, &[id]).await?;
+    let missing = missing_symbols(c, &symbol_pairs(&edges)).await?;
     let links: Vec<Value> = edges
         .iter()
         .filter(|e| e.memory_id == id)
-        .map(|e| link_json(e, id))
+        .map(|e| link_json(e, id, &missing))
         .collect();
     let from: Vec<Value> = edges
         .iter()
         .filter(|e| e.memory_id != id)
-        .map(|e| link_json(e, id))
+        .map(|e| link_json(e, id, &missing))
         .collect();
     Ok(json!({"key": key, "links": links, "linked_from": from}))
 }
@@ -898,16 +1060,62 @@ pub async fn successors(
 // Recall: about, supersedes, expansion
 // ---------------------------------------------------------------------------------------------------------
 
+/// Does a code link answer an anchor, counting the symbols `near` it (a symbol's callers and callees)? A link
+/// about one of those symbols answers a symbol anchor too.
+pub fn covers_near(
+    anchor: &Anchor,
+    near: &HashSet<String>,
+    link_path: Option<&str>,
+    link_symbol: Option<&str>,
+) -> bool {
+    covers(anchor, link_path, link_symbol)
+        || (matches!(anchor, Anchor::Symbol(_)) && link_symbol.is_some_and(|s| near.contains(s)))
+}
+
+/// Qualified names of the direct callers and callees of a symbol in a repository's latest index; empty when
+/// the repository has no index or the symbol is not in it.
+async fn symbol_neighbours(db: &PgPool, norm_url: &str, qual: &str) -> Vec<String> {
+    let found: Option<(Uuid, bool)> =
+        sqlx::query_as("select id, indexed_sha is not null from kg_repos where norm_url = $1")
+            .bind(norm_url)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let Some((repo, true)) = found else {
+        return vec![];
+    };
+    let Ok(kg::query::Resolved::One(s)) = kg::query::resolve(db, repo, qual).await else {
+        return vec![];
+    };
+    match kg::query::neighbors(
+        db,
+        repo,
+        s.id,
+        kg::query::Dir::Both,
+        &[kg::model::Rel::Calls],
+        1,
+        crate::code_tools::NEIGHBOUR_ANCHORS,
+    )
+    .await
+    {
+        Ok((hops, _)) => hops.into_iter().map(|h| h.symbol.qual).collect(),
+        Err(_) => vec![],
+    }
+}
+
 /// The memories `recall about=` asks for: a task, a memory's neighbours, or code (a repository, a path, a
-/// symbol) as [`covers`] decides. Also the memories learned on the task.
+/// symbol) as [`covers_near`] decides. Also the memories learned on the task.
 pub async fn about_ids(
     c: &mut PgConnection,
+    db: &PgPool,
     p: &Principal,
     pot: &ProjectRow,
     spec: &str,
 ) -> Result<HashSet<Uuid>> {
     let t = parse_target(spec)?;
-    let r = resolve(c, p, pot, &t).await?;
+    // a symbol that left the index still finds what was linked to it
+    let r = resolve_with(c, p, pot, &t, false).await?;
     let mut out: HashSet<Uuid> = HashSet::new();
     if let Some(task) = r.to_task {
         let ids: Vec<Uuid> = sqlx::query_scalar(
@@ -934,6 +1142,10 @@ pub async fn about_ids(
             (Some(p), None) => Anchor::Path(p.clone()),
             (None, None) => Anchor::Repo,
         };
+        let near: HashSet<String> = match &anchor {
+            Anchor::Symbol(q) => symbol_neighbours(db, norm, q).await.into_iter().collect(),
+            _ => HashSet::new(),
+        };
         let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
             "select l.memory_id, l.to_path, l.to_symbol from memory_links l join memories m on m.id = l.memory_id
               where m.project_id = $1 and l.to_repo = $2",
@@ -943,8 +1155,54 @@ pub async fn about_ids(
         .fetch_all(&mut *c)
         .await?;
         for (id, path, sym) in rows {
-            if covers(&anchor, path.as_deref(), sym.as_deref()) {
+            if covers_near(&anchor, &near, path.as_deref(), sym.as_deref()) {
                 out.insert(id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Most memories listed on a symbol, file, directory or repository of the code tools.
+const CODE_MEMORIES: usize = 20;
+
+/// The anchor an `explain_code` answer is about: what `kind` (repo, module, file or symbol) and `target`
+/// (`""`, a directory without its slash, a path, a qualified name) say.
+pub fn explain_anchor(kind: &str, target: &str) -> Anchor {
+    match kind {
+        "module" => Anchor::Path(format!("{}/", target.trim_end_matches('/'))),
+        "file" => Anchor::Path(target.to_string()),
+        "symbol" => Anchor::Symbol(target.to_string()),
+        _ => Anchor::Repo,
+    }
+}
+
+/// `CodeMemory` rows (`key`, `title`, `kind`) of the pot's memories linked to the code an anchor names in one of
+/// its repositories, newest first; superseded memories are left out.
+pub async fn code_memories(
+    db: &PgPool,
+    project: Uuid,
+    norm_url: &str,
+    anchor: &Anchor,
+) -> Result<Vec<Value>> {
+    let rows: Vec<(String, String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select m.key, m.title, m.kind, l.to_path, l.to_symbol
+           from memory_links l join memories m on m.id = l.memory_id
+          where m.project_id = $1 and l.to_repo = $2 and l.rel in ('about', 'relates_to')
+            and not exists (select 1 from memory_links s where s.to_memory = m.id and s.rel = 'supersedes')
+          order by m.updated_at desc, m.key",
+    )
+    .bind(project)
+    .bind(norm_url)
+    .fetch_all(db)
+    .await?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = vec![];
+    for (key, title, kind, path, sym) in rows {
+        if covers(anchor, path.as_deref(), sym.as_deref()) && seen.insert(key.clone()) {
+            out.push(json!({"key": key, "title": title, "kind": kind}));
+            if out.len() >= CODE_MEMORIES {
+                break;
             }
         }
     }
@@ -1074,7 +1332,8 @@ pub async fn link_memory(
     note: Option<&str>,
 ) -> Result<Value> {
     let key = pantry::key_of(key)?;
-    let target = parse_target(to)?;
+    let to = canonical(db, p, project, to).await?;
+    let target = parse_target(&to)?;
     let rel = rel
         .map(str::trim)
         .filter(|r| !r.is_empty())
@@ -1118,7 +1377,7 @@ pub async fn unlink_memory(
     let pot = project_by_key(&mut tx, p, &project.trim().to_uppercase()).await?;
     let id = memory_id(&mut tx, &pot, &key).await?;
     // a repository that left the pot can still be named by its url, to clear what pointed at it
-    let r = match resolve(&mut tx, p, &pot, &target).await {
+    let r = match resolve_with(&mut tx, p, &pot, &target, false).await {
         Ok(r) => r,
         Err(Error::NotFound(m))
             if matches!(
@@ -1231,6 +1490,7 @@ pub async fn neighbors(
             break;
         }
         let edges = edges_of(&mut c, &frontier).await?;
+        let missing = missing_symbols(&mut c, &symbol_pairs(&edges)).await?;
         let mut next = vec![];
         for e in edges {
             if (!rels.is_empty() && !rels.contains(&e.rel)) || !seen_edges.insert(e.id) {
@@ -1247,7 +1507,7 @@ pub async fn neighbors(
                     Some(e.memory_id),
                 )
             };
-            let mut v = link_json(&e, here);
+            let mut v = link_json(&e, here, &missing);
             let o = v.as_object_mut().unwrap();
             o.insert("depth".into(), json!(d));
             if here != root {
@@ -1351,7 +1611,7 @@ pub async fn apply_requested(
 }
 
 /// Links found in the text of a memory (`origin = 'auto'`): task references (`PAY-12`, other than the task it
-/// was learned on) and memory keys in backticks. Code mentions join with C6 (they need the code graph).
+/// was learned on) and memory keys in backticks. Code mentions are [`code_auto_links`] (they need the code graph).
 pub async fn auto_links(
     c: &mut PgConnection,
     pot: &ProjectRow,
@@ -1400,6 +1660,80 @@ pub async fn auto_links(
         }
     }
     Ok(())
+}
+
+/// Most code links one memory gets from its text.
+const MAX_CODE_MENTIONS: usize = 10;
+
+/// Mentions that are not memory keys: a backticked word that is the key of a memory of the pot is a link to
+/// that memory (made by [`auto_links`]), not a mention of a symbol of the same name.
+pub fn without_memory_keys(
+    mentions: Vec<kg::mentions::Mention>,
+    keys: &HashSet<String>,
+) -> Vec<kg::mentions::Mention> {
+    mentions
+        .into_iter()
+        .filter(|m| !(m.kind == kg::mentions::MentionKind::Identifier && keys.contains(&m.text)))
+        .collect()
+}
+
+/// `about` links of origin `auto` from the code a memory's text mentions: backticked identifiers and paths that
+/// name exactly one symbol or file of the pot's indexed repositories (an ambiguous name makes no link). Needs
+/// the code graph, so it runs after the save has committed; links already there stay.
+pub async fn code_auto_links(db: &PgPool, memory: Uuid) -> Result<usize> {
+    let Some((project, title, body)): Option<(Uuid, String, String)> =
+        sqlx::query_as("select project_id, title, body from memories where id = $1")
+            .bind(memory)
+            .fetch_optional(db)
+            .await?
+    else {
+        return Ok(0);
+    };
+    let text = link_text(&title, &body);
+    let mentions = kg::mentions::candidates(&text);
+    if mentions.is_empty() {
+        return Ok(0);
+    }
+    let repos: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "select r.name, k.id, r.norm_url from project_repos r join kg_repos k on k.norm_url = r.norm_url
+          where r.project_id = $1 and k.indexed_sha is not null order by r.seq",
+    )
+    .bind(project)
+    .fetch_all(db)
+    .await?;
+    if repos.is_empty() {
+        return Ok(0);
+    }
+    let keys: HashSet<String> =
+        sqlx::query_scalar("select key from memories where project_id = $1 and key = any($2)")
+            .bind(project)
+            .bind(backticked_keys(&text))
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .collect();
+    let mentions = without_memory_keys(mentions, &keys);
+    let aliases: Vec<(String, Uuid)> = repos.iter().map(|r| (r.0.clone(), r.1)).collect();
+    let refs = kg::mentions::resolve_mentions(db, &aliases, &mentions)
+        .await
+        .map_err(|e| Error::Internal(format!("{e:#}")))?;
+    let mut c = db.acquire().await?;
+    let mut made = 0;
+    for r in refs.into_iter().take(MAX_CODE_MENTIONS) {
+        let Some(norm) = repos.iter().find(|x| x.1 == r.repo).map(|x| x.2.clone()) else {
+            continue;
+        };
+        let res = Resolved {
+            to_repo: Some(norm),
+            to_path: if r.qual.is_none() { Some(r.path) } else { None },
+            to_symbol: r.qual,
+            ..Default::default()
+        };
+        if insert_link(&mut c, memory, "about", &res, None, "auto", None).await? {
+            made += 1;
+        }
+    }
+    Ok(made)
 }
 
 /// Text that auto links are read from.
@@ -1543,7 +1877,108 @@ mod tests {
         assert_eq!(fused[0].0, b);
         assert_eq!(fused.len(), 3);
         assert!(fused[0].1 > fused[1].1);
-        assert!(rrf(&[]).is_empty());
+        assert!(rrf::<Uuid>(&[]).is_empty());
+        let by_name = rrf(&[vec!["x", "y"], vec!["y"]]);
+        assert_eq!(by_name[0].0, "y");
+    }
+
+    fn edge(alias: Option<&str>, symbol: Option<&str>) -> EdgeRow {
+        EdgeRow {
+            id: Uuid::new_v4(),
+            memory_id: Uuid::new_v4(),
+            rel: "about".into(),
+            to_memory: None,
+            from_key: "from".into(),
+            from_title: "From".into(),
+            to_key: None,
+            to_title: None,
+            task: None,
+            to_repo: Some("github.com/acme/backend".into()),
+            to_path: None,
+            to_symbol: symbol.map(String::from),
+            alias: alias.map(String::from),
+            note: None,
+            origin: "person".into(),
+            created_by: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_symbol_missing_from_the_index_makes_its_link_stale() {
+        let e = edge(Some("backend"), Some("src/a.rs::gone"));
+        let none = HashSet::new();
+        assert_eq!(link_json(&e, e.memory_id, &none)["stale"], false);
+        let gone = HashSet::from([(
+            "github.com/acme/backend".to_string(),
+            "src/a.rs::gone".to_string(),
+        )]);
+        assert_eq!(link_json(&e, e.memory_id, &gone)["stale"], true);
+        // another symbol of the repository, or the same name in another repository, is not
+        let other = edge(Some("backend"), Some("src/a.rs::here"));
+        assert_eq!(link_json(&other, other.memory_id, &gone)["stale"], false);
+        // a repository that left the pot is stale whatever the index says
+        let left = edge(None, Some("src/a.rs::here"));
+        assert_eq!(link_json(&left, left.memory_id, &none)["stale"], true);
+        // the symbols to ask the index about: those of repositories still in the pot, once each
+        let edges = [
+            edge(Some("backend"), Some("a")),
+            edge(Some("backend"), Some("a")),
+            edge(None, Some("b")),
+            edge(Some("backend"), None),
+        ];
+        assert_eq!(
+            symbol_pairs(&edges),
+            vec![("github.com/acme/backend".to_string(), "a".to_string())]
+        );
+    }
+
+    #[test]
+    fn neighbours_widen_a_symbol_anchor_only() {
+        let sym = Anchor::Symbol("src/a.rs::run".into());
+        let near = HashSet::from(["src/b.rs::helper".to_string()]);
+        assert!(covers_near(&sym, &near, None, Some("src/b.rs::helper")));
+        assert!(covers_near(&sym, &near, None, Some("src/a.rs::run")));
+        assert!(!covers_near(&sym, &near, None, Some("src/c.rs::other")));
+        // a neighbour's file or a path anchor is not widened
+        assert!(!covers_near(&sym, &near, Some("src/b.rs"), None));
+        let file = Anchor::Path("src/a.rs".into());
+        assert!(!covers_near(&file, &near, None, Some("src/b.rs::helper")));
+    }
+
+    #[test]
+    fn explain_targets_become_anchors() {
+        assert_eq!(explain_anchor("repo", ""), Anchor::Repo);
+        assert_eq!(
+            explain_anchor("module", "src/pay"),
+            Anchor::Path("src/pay/".into())
+        );
+        assert_eq!(
+            explain_anchor("file", "src/a.rs"),
+            Anchor::Path("src/a.rs".into())
+        );
+        assert_eq!(
+            explain_anchor("symbol", "src/a.rs::run"),
+            Anchor::Symbol("src/a.rs::run".into())
+        );
+    }
+
+    #[test]
+    fn a_backticked_memory_key_is_not_a_symbol_mention() {
+        let ms = kg::mentions::candidates("see `deploy-notes`, `charge` and `src/pay.rs`");
+        let keys = HashSet::from(["deploy-notes".to_string()]);
+        let kept: Vec<String> = without_memory_keys(ms, &keys)
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(kept, vec!["charge", "src/pay.rs"]);
+    }
+
+    #[test]
+    fn a_full_batch_means_more_may_wait() {
+        assert!(!more_to_embed(0));
+        assert!(!more_to_embed(EMBED_BATCH as usize - 1));
+        assert!(more_to_embed(EMBED_BATCH as usize));
     }
 
     #[test]

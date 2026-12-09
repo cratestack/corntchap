@@ -99,10 +99,37 @@ pub fn scope_sql(agent: &str) -> String {
     )
 }
 
-/// SQL: one repository of a pot with what it depends on. Needs alias `r` (project_repos).
+/// SQL: one repository of a pot with what it depends on and its code graph's state (`index`, a
+/// `RepoIndexView`: the same mapping as `code_tools::repo_index_json`, in SQL because pots are listed in
+/// one statement). Needs alias `r` (project_repos).
 const REPO_JSON: &str = "jsonb_build_object('name', r.name, 'url', r.url, 'default_branch', r.default_branch,
               'depends_on', coalesce((select jsonb_agg(jsonb_build_object('name', u.name, 'mode', l.mode) order by u.name)
-                   from repo_links l join project_repos u on u.id = l.depends_on_id where l.repo_id = r.id), '[]'::jsonb))";
+                   from repo_links l join project_repos u on u.id = l.depends_on_id where l.repo_id = r.id), '[]'::jsonb),
+              'index', coalesce((
+                select jsonb_build_object(
+                    'repo', r.name, 'url', k.url, 'branch', k.branch,
+                    'state', case when k.state = 'orphaned' then 'queued'
+                                  when k.state = 'failed' and j.id is not null then 'queued' else k.state end,
+                    'sha', k.indexed_sha, 'indexed_at', k.indexed_at,
+                    'files', greatest(coalesce((k.stats->>'files')::bigint, 0), 0),
+                    'symbols', greatest(coalesce((k.stats->>'symbols')::bigint, 0), 0),
+                    'chunks', greatest(coalesce((k.stats->>'chunks')::bigint, 0), 0),
+                    'embedded', greatest(coalesce((k.stats->>'embedded')::bigint, 0), 0),
+                    'languages', coalesce((select jsonb_agg(jsonb_build_object('language', x.key, 'files', x.value::bigint)
+                                                            order by x.value::bigint desc, x.key)
+                                             from jsonb_each_text(case when jsonb_typeof(k.stats->'languages') = 'object'
+                                                                       then k.stats->'languages' else '{}'::jsonb end) x), '[]'::jsonb),
+                    'error', k.error->>'why', 'error_reason', k.error->>'reason',
+                    'queued_sha', case when j.id is not null and j.sha is distinct from k.indexed_sha then j.sha end,
+                    'shared_pots', (select count(distinct sp.project_id) from project_repos sp where sp.norm_url = k.norm_url))
+                  from kg_repos k
+                  left join lateral (select id, sha from kg_jobs j
+                                      where j.repo_id = k.id and j.kind = 'index' and j.state in ('queued', 'running')
+                                      order by (j.state = 'running') desc, j.id desc limit 1) j on true
+                 where k.norm_url = r.norm_url),
+                jsonb_build_object('repo', r.name, 'url', r.url, 'branch', null, 'state', 'queued', 'sha', null,
+                    'indexed_at', null, 'files', 0, 'symbols', 0, 'chunks', 0, 'embedded', 0, 'languages', '[]'::jsonb,
+                    'error', null, 'error_reason', null, 'queued_sha', null, 'shared_pots', 1)))";
 
 /// SQL: the JSON array of a pot's repositories (with what each depends on), first added first;
 /// `project` is the SQL expression of the pot's id.

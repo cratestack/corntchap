@@ -399,6 +399,7 @@ impl ProcedureRegistry for Procedures {
         typed(claim_reply(
             service::claim_next(
                 &self.state.db,
+                &self.state.config.kg,
                 &p,
                 &a.project.to_uppercase(),
                 &csv(&a.labels),
@@ -432,6 +433,7 @@ impl ProcedureRegistry for Procedures {
         typed(claim_reply(
             service::claim_task(
                 &self.state.db,
+                &self.state.config.kg,
                 &p,
                 &a.id,
                 a.station.as_deref(),
@@ -681,13 +683,17 @@ impl ProcedureRegistry for Procedures {
             tags: csv(&a.tags),
             limit: a.limit,
         };
-        let vectors = crate::memory_links::vectors(&self.state.config.kg).await;
-        let o = pantry::RecallOpts {
-            about: a.about,
-            expand: a.expand.unwrap_or(true),
-            vectors: vectors.as_ref(),
-        };
-        typed(pantry::recall_with(&self.state.db, &p, r, o).await)
+        typed(
+            pantry::recall_hybrid(
+                &self.state.db,
+                &self.state.config.kg,
+                &p,
+                r,
+                a.about,
+                a.expand.unwrap_or(true),
+            )
+            .await,
+        )
     }
 
     async fn memory_page(
@@ -782,13 +788,17 @@ impl ProcedureRegistry for Procedures {
             notify: a.notify.unwrap_or(false),
             station: a.station,
         };
-        let vectors = crate::memory_links::vectors(&self.state.config.kg).await;
-        let o = pantry::RememberOpts {
-            about: csv(&a.about),
-            supersedes: a.supersedes,
-            vectors: vectors.as_ref(),
-        };
-        typed(pantry::remember_with(&self.state.db, &p, r, o).await)
+        typed(
+            pantry::remember_hybrid(
+                &self.state.db,
+                &self.state.config.kg,
+                &p,
+                r,
+                csv(&a.about),
+                a.supersedes,
+            )
+            .await,
+        )
     }
 
     async fn memory_link(

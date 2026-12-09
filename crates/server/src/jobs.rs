@@ -50,6 +50,9 @@ pub fn spawn_listener(state: AppState) {
     });
 }
 
+/// How often the leader embeds memories that are dirty.
+const MEMORY_EMBED_EVERY: Duration = Duration::from_secs(30);
+
 /// Leader election by Postgres advisory lock; the lock dies with its connection.
 pub fn spawn_leader(state: AppState) {
     tokio::spawn(async move {
@@ -140,10 +143,24 @@ async fn run_jobs(state: AppState) {
             }
         }
     };
+    // Memories saved over REST or by `complete` are embedded here (saves over MCP embed at once, recall embeds
+    // what is left before it reads): every 30 s, one replica.
+    let e = state.clone();
+    let embed_memories = async move {
+        let mut tick = tokio::time::interval(MEMORY_EMBED_EVERY);
+        loop {
+            tick.tick().await;
+            let n = crate::memory_links::embed_pending(&e.db, &e.config.kg).await;
+            if n > 0 {
+                tracing::debug!("pantry: embedded {n} memories");
+            }
+        }
+    };
     tokio::select! {
         _ = reaper => {},
         _ = files => {},
         _ = kg_poll => {},
+        _ = embed_memories => {},
         _ = async move {
             let (dispatcher, failures) = Dispatcher::new(state);
             dispatcher.run(failures).await

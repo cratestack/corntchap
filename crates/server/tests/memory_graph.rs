@@ -2,9 +2,9 @@
 //! pot isolation, supersedes and contradicts in recall, hybrid recall with the mock embedder, recall anchored
 //! to code, stale links, automatic links and the walk of `memory_neighbors`.
 //!
-//! These tests need pgvector in the test database (migration 0044), like every server test. Symbol links are
-//! stored as given until C6's code-graph access resolves them: `stale` is true for a link whose repository left
-//! the pot, and not yet for a symbol that left the index.
+//! These tests need pgvector in the test database (migration 0044), like every server test. Here the repository
+//! `backend` is never indexed, so its symbol links are stored as given; against an index (symbols checked,
+//! stale when they leave it, mentions, neighbours) see `code_tools.rs`.
 #![allow(clippy::type_complexity)]
 mod common;
 use corntchap::{admin, memory_links::embed_text, state::KgEmbed};
@@ -1299,4 +1299,77 @@ async fn without_an_embedding_endpoint_recall_is_words_and_links() {
     // listing without a query carries no relevance
     let r = w.recall(json!({"project": "PAY"})).await;
     assert!(r[0].get("rank").is_none() || r[0]["rank"].is_null());
+}
+
+/// REST and MCP save and recall the same way: `about` and `supersedes` link, the embedding endpoint embeds,
+/// `about` anchors a recall.
+#[tokio::test]
+async fn rest_saves_and_recalls_like_mcp() {
+    let mock = MockEmbed::start().await;
+    let w = world_with(Some(mock)).await;
+    let (st, v) = w
+        .app
+        .post(
+            &w.a1,
+            "/projects/PAY/pantry",
+            json!({"key": "old-way", "title": "Old way", "body": "The old way to retry."}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = w
+        .app
+        .post(
+            &w.a1,
+            "/projects/PAY/pantry",
+            json!({"key": "new-way", "title": "New way", "body": "The new way to retry.",
+                   "about": ["file:backend:src/pay/mod.rs", "task:PAY-1"], "supersedes": "old-way"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    // linked, and embedded on save
+    assert_eq!(
+        w.count("select count(*) from memory_links l join memories m on m.id = l.memory_id where m.key = 'new-way'")
+            .await,
+        3
+    );
+    assert_eq!(
+        w.count("select count(*) from memories where key = 'new-way' and embedding is not null")
+            .await,
+        1
+    );
+    // recall over REST: the anchor narrows, the superseded memory is gone
+    let (st, v) = w
+        .app
+        .get(
+            &w.a2,
+            "/projects/PAY/pantry?about=file:backend:src/pay/mod.rs",
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(keys(&v), ["new-way"], "{v}");
+    let (_, v) = w.app.get(&w.a2, "/projects/PAY/pantry?q=retry").await;
+    assert!(!keys(&v).contains(&"old-way".to_string()), "{v}");
+    assert!(keys(&v).contains(&"new-way".to_string()), "{v}");
+}
+
+/// The scheduled embedding: dirty memories (saved over REST or by `complete`) get vectors without a recall.
+#[tokio::test]
+async fn dirty_memories_are_embedded_on_a_schedule() {
+    let mock = MockEmbed::start().await;
+    let w = world_with(Some(mock)).await;
+    w.remember("PAY", "one", "One", "First.", json!({})).await;
+    w.remember("SHOP", "two", "Two", "Second.", json!({})).await;
+    exec(&w.app.state.db, "update memories set embedded_at = null").await;
+    let n = corntchap::memory_links::embed_pending(&w.app.state.db, &w.app.state.config.kg).await;
+    assert_eq!(n, 2);
+    assert_eq!(
+        w.count("select count(*) from memories where embedded_at is null or embedding is null")
+            .await,
+        0
+    );
+    // nothing dirty: nothing to do
+    assert_eq!(
+        corntchap::memory_links::embed_pending(&w.app.state.db, &w.app.state.config.kg).await,
+        0
+    );
 }

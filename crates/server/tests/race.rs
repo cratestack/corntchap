@@ -94,9 +94,18 @@ async fn ten_agents_race_over_fifty_tasks() {
         handles.push(tokio::spawn(async move {
             let mut done = vec![];
             loop {
-                let r = service::claim_next(&pool, &a, "PAY", &[], None, None, None)
-                    .await
-                    .unwrap();
+                let r = service::claim_next(
+                    &pool,
+                    &corntchap::state::KgConfig::default(),
+                    &a,
+                    "PAY",
+                    &[],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
                 if r["none"] == true {
                     break;
                 }
@@ -198,18 +207,36 @@ async fn expired_lease_is_fenced() {
     )
     .await
     .unwrap();
-    let first = service::claim_next(&pool, &ag[0], "PAY", &[], None, None, None)
-        .await
-        .unwrap();
+    let first = service::claim_next(
+        &pool,
+        &corntchap::state::KgConfig::default(),
+        &ag[0],
+        "PAY",
+        &[],
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let e1 = first["lease"]["epoch"].as_i64().unwrap();
     // lease runs out; the second agent takes over
     sqlx::query("update tasks set lease_expires_at = now() - interval '1 second'")
         .execute(&pool)
         .await
         .unwrap();
-    let second = service::claim_next(&pool, &ag[1], "PAY", &[], None, None, None)
-        .await
-        .unwrap();
+    let second = service::claim_next(
+        &pool,
+        &corntchap::state::KgConfig::default(),
+        &ag[1],
+        "PAY",
+        &[],
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let e2 = second["lease"]["epoch"].as_i64().unwrap();
     assert!(e2 > e1);
     let err = service::complete(&pool, &ag[0], "PAY-1", e1, "late", false, "nothing new")

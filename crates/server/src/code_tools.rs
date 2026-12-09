@@ -28,6 +28,7 @@ use crate::{
         access::{self, CodeScope},
         enqueue,
     },
+    memory_links::{self, Anchor},
     paging,
     state::{AppState, KgEmbed},
 };
@@ -38,6 +39,8 @@ pub const SEARCH_REPOS: usize = 10;
 pub const WALK_CAP: usize = 2_000;
 /// Nodes a path search explores at most.
 pub const PATH_CAP: usize = 20_000;
+/// Callers and callees whose memories join a recall about a symbol, at most.
+pub const NEIGHBOUR_ANCHORS: usize = 50;
 /// Callers and callees shown per hit with `expand`.
 const EXPAND: usize = 5;
 
@@ -332,15 +335,15 @@ pub fn hops_json(start: &Symbol, hops: &[Hop]) -> Vec<Value> {
         .collect()
 }
 
-fn detail_json(d: &SymbolDetail, index: Value) -> Value {
+fn detail_json(d: &SymbolDetail, memories: Vec<Value>, index: Value) -> Value {
     json!({
         "symbol": symbol_json(&d.symbol),
         "container": d.container.as_ref().map(symbol_json),
         "body": d.body, "truncated": d.truncated,
         "callers": symbols_json(&d.callers), "callees": symbols_json(&d.callees), "members": symbols_json(&d.members),
         "docs": d.docs.iter().map(doc_json).collect::<Vec<_>>(),
-        // memories linked about the symbol: filled in with the memory graph (link_memory)
-        "memories": [],
+        // this pot's memories linked about the symbol, its file or a directory above (link_memory)
+        "memories": memories,
         "index": index,
     })
 }
@@ -381,7 +384,12 @@ fn module_links_json(v: &Value) -> Value {
     )
 }
 
-fn explain_json(x: &Explain, index: Value) -> Value {
+fn explain_json(
+    x: &Explain,
+    memories: Vec<Value>,
+    symbol_memories: Vec<Value>,
+    index: Value,
+) -> Value {
     json!({
         "target": x.target,
         "kind": match x.kind { ExplainKind::Repo => "repo", ExplainKind::Module => "module", ExplainKind::File => "file", ExplainKind::Symbol => "symbol" },
@@ -400,8 +408,8 @@ fn explain_json(x: &Explain, index: Value) -> Value {
         })).collect::<Vec<_>>(),
         "more_children": x.more_children,
         "docs": x.docs.iter().map(doc_json).collect::<Vec<_>>(),
-        "symbol": x.symbol.as_ref().map(|d| detail_json(d, index.clone())),
-        "memories": [],
+        "symbol": x.symbol.as_ref().map(|d| detail_json(d, symbol_memories, index.clone())),
+        "memories": memories,
         "index": index,
     })
 }
@@ -677,7 +685,14 @@ pub async fn get(
     let id = t.id()?;
     let s = resolve_one(&state.db, id, symbol).await?;
     let d = query::symbol(&state.db, id, s.id).await.map_err(qerr)?;
-    Ok(detail_json(&d, t.index()))
+    let memories = memory_links::code_memories(
+        &state.db,
+        t.scope.project,
+        &t.scope.norm_url,
+        &Anchor::Symbol(s.qual.clone()),
+    )
+    .await?;
+    Ok(detail_json(&d, memories, t.index()))
 }
 
 /// `code_neighbors`.
@@ -788,7 +803,25 @@ pub async fn explain(
     let x = query::explain(&state.db, t.id()?, target_)
         .await
         .map_err(qerr)?;
-    Ok(explain_json(&x, t.index()))
+    let kind = match x.kind {
+        ExplainKind::Repo => "repo",
+        ExplainKind::Module => "module",
+        ExplainKind::File => "file",
+        ExplainKind::Symbol => "symbol",
+    };
+    let memories = memory_links::code_memories(
+        &state.db,
+        t.scope.project,
+        &t.scope.norm_url,
+        &memory_links::explain_anchor(kind, &x.target),
+    )
+    .await?;
+    let symbol_memories = if x.symbol.is_some() {
+        memories.clone()
+    } else {
+        vec![]
+    };
+    Ok(explain_json(&x, memories, symbol_memories, t.index()))
 }
 
 /// `list_repo_index`: the pot's repositories by alias.
