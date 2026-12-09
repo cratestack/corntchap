@@ -226,7 +226,7 @@ export function StationList({
       ) : (
         <>
           <p className="text-[12px] text-muted-foreground">
-            The fire wakes each station’s session directly, so work resumes where it left off. A station bound to a fire is woken only by that one; “any fire” means every fire of its owner is woken for it. The main station <Star className="inline size-3 align-[-1px]" aria-hidden="true" /> answers messages and mentions in its pot.
+            The fire wakes each station’s session directly, so work resumes where it left off. A station bound to a fire is woken only by that one; “unbound” means the fires of its cook’s bound relay targets, else every non-dedicated fire of its owner, are woken for it. The main station <Star className="inline size-3 align-[-1px]" aria-hidden="true" /> answers messages and mentions in its pot.
           </p>
           <VirtualList<StationView>
             items={list.items}

@@ -29,6 +29,7 @@ cleanup() {
   "$RUNTIME" rm -f "$NAME" >/dev/null 2>&1 || true
   [ -z "${SERVER_PID:-}" ] || kill "$SERVER_PID" 2>/dev/null || true
   [ -z "${DECOY_PID:-}" ] || kill "$DECOY_PID" 2>/dev/null || true
+  [ -z "${TAP_PID:-}" ] || kill "$TAP_PID" 2>/dev/null || true
   psqlc "drop database if exists $DB" >/dev/null 2>&1 || true
   rm -rf "$WORK"
   exit $rc
@@ -62,7 +63,8 @@ step "pool"   # worker keygen --out F writes F (0600) and F.pub; worker pool add
 "$CLI" worker keygen --out "$WORK/pool.key"
 "$CLI" worker pool add smoke --team acme --pot PAY --public-key-file "$WORK/pool.key.pub" --max-workers 2
 printf 'smoke-llm-key\n' > "$WORK/llm.key"
-chmod 0644 "$WORK/pool.key" "$WORK/llm.key"   # bind-mounted read-only; root in the container reads them
+chmod 0400 "$WORK/pool.key"   # the entrypoint refuses a pool key that other users can read
+chmod 0644 "$WORK/llm.key"    # bind-mounted read-only; root in the container stages a copy for the agent
 
 step "decoy fire (must stay silent)"
 # A second fire of the same owner with a [[target]] for the worker's cook (pool smoke, worker smoke-1 =>
@@ -84,6 +86,9 @@ cwd     = "$WORK"
 timeout = "1m"
 TOML
 CORNTCHAP_CONFIG_DIR=$WORK/decoy-cfg CORNTCHAP_RELAY_TOKEN=$DECOY_TOKEN "$CLI" fire >"$WORK/decoy.log" 2>&1 & DECOY_PID=$!
+# and a raw tap on the decoy fire's wake stream: no `wake` event may arrive on it for the worker's station
+curl -sN -H "Authorization: Bearer $DECOY_TOKEN" -H 'accept: text/event-stream' "$SERVER/api/v1/relay/stream" >"$WORK/decoy.sse" 2>/dev/null & TAP_PID=$!
+wait_for 15 "the decoy's wake stream" grep -q 'event: ping' "$WORK/decoy.sse"
 
 step "worker container"
 "$RUNTIME" run -d --name "$NAME" --network host \
@@ -108,5 +113,18 @@ step "a wake reaches only the worker's fire"
 wait_for 60 "the worker to receive the wake" bash -c "'$RUNTIME' logs '$NAME' 2>&1 | grep -qE 'relay: (opencode at|smoke-smoke-1)'"
 sleep 3
 [ ! -e "$WORK/decoy-ran" ] || fail "the decoy fire was woken"
+# a routing leak shows on the decoy's own stream and in its log, not only in whether its agent ran
+if grep -q '^event: wake' "$WORK/decoy.sse"; then
+  echo "---- decoy stream"; cat "$WORK/decoy.sse"; fail "a wake for the worker's station leaked to the decoy fire's stream"
+fi
+! grep -q 'smoke-smoke-1' "$WORK/decoy.log" || fail "the decoy fire's log names the worker's cook"
+! grep -q 'opencode at' "$WORK/decoy.log" || fail "the decoy fire tried to reach an OpenCode"
+# the worker's fire is dedicated and its token is out of the agent's reach: OpenCode's user cannot read the relay's files
+"$RUNTIME" exec "$NAME" sh -c 'set -e; w=/state/workers/smoke-1
+  if setpriv --reuid=10001 --regid=10001 --clear-groups cat "$w/config/credentials.toml" >/dev/null 2>&1; then exit 1; fi
+  tok=$(setpriv --reuid=10001 --regid=10001 --clear-groups cat "$w/agent/cook.token")
+  # the agent'"'"'s token is bound to the pot: refused on REST
+  code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $tok" "'$SERVER'/api/v1/me" || true)
+  [ "$code" = 401 ] || [ "$code" = 403 ]' || fail "file access of the agent user is wrong (the fire token must not be readable by uid 10001)"
 
 echo; echo "WORKER SMOKE OK"

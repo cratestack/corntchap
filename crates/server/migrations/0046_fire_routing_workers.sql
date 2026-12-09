@@ -3,6 +3,8 @@
 -- fire of the owner. Deleting a fire unbinds what it served.
 alter table stations add column fire_id uuid references principals(id) on delete set null;
 alter table wake_targets add column fire_id uuid references principals(id) on delete set null;
+-- the relay target a worker mint made for its cook; mints touch only that one, never a target the owner added
+alter table wake_targets add column worker_managed boolean not null default false;
 create index stations_fire on stations (fire_id) where fire_id is not null;
 create index wake_targets_fire on wake_targets (fire_id) where fire_id is not null;
 

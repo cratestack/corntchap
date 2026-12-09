@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { useQueries } from "@tanstack/react-query";
 import { Cloud, Flame, MessageSquare, Loader2, MessageCircle, Minus, Pencil, Plug, Plus, Power, RotateCw, Server, Trash2, UserPlus, Webhook } from "lucide-react";
@@ -365,12 +365,22 @@ export function AddWake({
   const call = useV1Call();
   const proc = useProcCall();
   const navigate = useNavigate();
-  const [type, setType] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const choice = type ?? (runtime === "cloud" ? "claude-routine" : "relay");
-  // the fire a relay target is bound to: none means every fire of the owner is woken (the console warns about it)
+  const type = useStoreValue<string | null>(null);
+  const busy = useStoreValue(false);
+  const choice = type.value ?? (runtime === "cloud" ? "claude-routine" : "relay");
+  // the fire a relay target is bound to: none means every non-dedicated fire of the owner is woken (the console warns about it)
   const fire = useStoreValue<string | null>(null);
   const fireQuery = useStoreValue("");
+  // each time the dialog opens it starts clean: a fire picked (or typed) last time must not be submitted unseen
+  const { set: setType } = type;
+  const { set: setFire } = fire;
+  const { set: setFireQuery } = fireQuery;
+  useEffect(() => {
+    if (!open) return;
+    setType(null);
+    setFire(null);
+    setFireQuery("");
+  }, [open, setType, setFire, setFireQuery]);
   const fires = useFiresSource(fireQuery.value, {}, { enabled: open && choice === "relay" });
   const options = [
     { id: "relay", title: "Relay", sub: "A fire on your laptop wakes its sessions", icon: Flame },
@@ -386,7 +396,7 @@ export function AddWake({
   ];
   async function submit(e: FormEvent) {
     e.preventDefault();
-    setBusy(true);
+    busy.set(true);
     try {
       if (choice === "relay") {
         await call("POST", `/agents/${agent}/wake-targets`, { type: choice, config: {}, fire: fire.value });
@@ -400,7 +410,7 @@ export function AddWake({
     } catch (err) {
       toast.error("Could not add it", { description: errorMessage(err) });
     } finally {
-      setBusy(false);
+      busy.set(false);
     }
   }
   return (
@@ -421,7 +431,7 @@ export function AddWake({
                     type="button"
                     role="radio"
                     aria-checked={on}
-                    onClick={() => setType(o.id)}
+                    onClick={() => type.set(o.id)}
                     className={cn("flex min-h-14 w-full items-center gap-3 px-3.5 py-2.5 text-left transition-colors", on ? "bg-primary/5" : "hover:bg-muted/50")}
                   >
                     <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
@@ -444,8 +454,8 @@ export function AddWake({
                 <VirtualCombobox<PrincipalView>
                   id="wake-fire"
                   label="Fire"
-                  placeholder="Any fire"
-                  nullOption="Any fire"
+                  placeholder="Unbound"
+                  nullOption="Unbound"
                   source={fires}
                   onQuery={fireQuery.set}
                   itemKey={(f) => f.name}
@@ -457,7 +467,7 @@ export function AddWake({
                   {fire.value ? (
                     <>Wakes for {agent} reach only <span className="font-mono">{fire.value}</span>, and no other fire.</>
                   ) : (
-                    <>Without a fire, every fire of {agent}&rsquo;s owner is woken for it, and the first to run a session binds that station to itself.</>
+                    <>Unbound: every fire of {agent}&rsquo;s owner except a worker&rsquo;s own (those are dedicated) is woken for it, and the first to run a session binds that station to itself.</>
                   )}
                 </p>
               </div>
@@ -475,8 +485,8 @@ export function AddWake({
             </p>
           </FormSheetBody>
           <FormSheetFoot>
-            <Button type="submit" disabled={busy} className="max-sm:h-11">
-              {busy && <Loader2 className="animate-spin" />} {choice === "relay" ? "Add the relay" : "Continue to setup"}
+            <Button type="submit" disabled={busy.value} className="max-sm:h-11">
+              {busy.value && <Loader2 className="animate-spin" />} {choice === "relay" ? "Add the relay" : "Continue to setup"}
             </Button>
             <Button type="button" variant="ghost" className="max-sm:h-11" onClick={() => onOpenChange(false)}>
               Cancel

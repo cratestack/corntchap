@@ -38,10 +38,13 @@ pub const SCHEME: &str = "CT-Ed25519";
 type J = Result<Json<Value>>;
 
 /// The exact string a worker signs:
-/// `corntchap-worker-v1\n{METHOD}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}`
-/// with `path` the request path as sent (no query), e.g. `/api/v1/workers/mint`.
+/// `corntchap-worker-v1\n{METHOD}\n{host}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}`
+/// with `host` the server identity ([`server_identity`]: the host of the URL the worker was told to
+/// use, so a signature for one server is no good at another) and `path` relative to the API root
+/// ([`api_path`]), e.g. `/workers/mint`: a proxy prefix in front of `/api/v1` changes neither.
 pub fn signing_string(
     method: &str,
+    host: &str,
     path: &str,
     pool: &str,
     ts: i64,
@@ -49,10 +52,30 @@ pub fn signing_string(
     body: &[u8],
 ) -> String {
     format!(
-        "{DOMAIN}\n{}\n{path}\n{pool}\n{ts}\n{nonce}\n{}",
+        "{DOMAIN}\n{}\n{host}\n{path}\n{pool}\n{ts}\n{nonce}\n{}",
         method.to_ascii_uppercase(),
         hex::encode(auth::sha256(body))
     )
+}
+
+/// The identity of a server in a signed request: the lower-cased host of its URL, with the port when
+/// it is not the scheme's default (`corn.example.com`, `127.0.0.1:8080`). `None` for a URL without a host.
+pub fn server_identity(url: &str) -> Option<String> {
+    let u = url::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    Some(match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    })
+}
+
+/// The request path relative to the API root: `/api/v1/workers/mint` and
+/// `/corntchap/api/v1/workers/mint` (behind a proxy prefix) are both `/workers/mint`.
+pub fn api_path(path: &str) -> &str {
+    match path.find("/api/v1/") {
+        Some(i) => &path[i + "/api/v1".len()..],
+        None => path,
+    }
 }
 
 /// What the `Authorization: CT-Ed25519 ...` header says.
@@ -229,7 +252,18 @@ async fn caller(
     .await?
     .ok_or(Error::Unauthorized)?;
     let now = chrono::Utc::now().timestamp();
-    let message = signing_string(method.as_str(), path, &s.pool, s.ts, &s.nonce, body);
+    let host = server_identity(&state.config.public_url).ok_or_else(|| {
+        Error::Internal("PUBLIC_URL has no host: signed requests cannot be checked".into())
+    })?;
+    let message = signing_string(
+        method.as_str(),
+        &host,
+        api_path(path),
+        &s.pool,
+        s.ts,
+        &s.nonce,
+        body,
+    );
     if !in_window(s.ts, now) || !verify(&pool.public_key, &message, &s.sig) {
         return Err(Error::Unauthorized);
     }
@@ -252,6 +286,28 @@ async fn caller(
         )));
     }
     Ok(Caller::Pool(pool))
+}
+
+/// A pool-signed mint acts as the pool's owner: they must still be an enabled user and a member of
+/// the pool's team, so a person who left the team (or was disabled) takes their pools' keys with them.
+async fn pool_owner_active(c: &mut PgConnection, pool: &Pool) -> Result<()> {
+    let ok: bool = sqlx::query_scalar(
+        "select exists (select 1 from principals u
+                        join team_members tm on tm.principal_id = u.id and tm.team_id = $2
+                        where u.id = $1 and u.kind = 'user' and u.disabled_at is null)",
+    )
+    .bind(pool.owner_id)
+    .bind(pool.team_id)
+    .fetch_one(c)
+    .await?;
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Forbidden(format!(
+            "the owner of worker pool {} is disabled or no longer in its team",
+            pool.name
+        )))
+    }
 }
 
 fn json_body(body: &[u8]) -> Result<Value> {
@@ -375,7 +431,7 @@ async fn ensure_principal(
 }
 
 /// Make the worker real, all in one transaction and again on every call: its cook (in the pool's
-/// team), its fire, one relay target of the cook bound to the fire, fresh tokens for both
+/// team), its fire, the cook's own relay target (marked `worker_managed`) bound to the fire, fresh tokens for both
 /// (everything older is revoked), the `workers` row and a `worker.minted` event.
 async fn ensure_worker(db: &PgPool, sp: Spec) -> Result<Value> {
     let mut tx = db.begin().await?;
@@ -419,22 +475,16 @@ async fn ensure_worker(db: &PgPool, sp: Spec) -> Result<Value> {
     .bind(cook)
     .execute(&mut *tx)
     .await?;
-    // exactly one relay target, bound to the fire and to the pot
+    // the worker's own relay target, bound to the fire and to the pot. Only the one it manages
+    // (`worker_managed`) is touched: a relay target the owner added by hand stays as it is.
     let keep: Option<Uuid> = sqlx::query_scalar(
-        "select id from wake_targets where agent_id = $1 and type = 'relay' order by id limit 1",
+        "select id from wake_targets where agent_id = $1 and type = 'relay' and worker_managed order by id limit 1",
     )
     .bind(cook)
     .fetch_optional(&mut *tx)
     .await?;
     let target = match keep {
         Some(t) => {
-            sqlx::query(
-                "delete from wake_targets where agent_id = $1 and type = 'relay' and id <> $2",
-            )
-            .bind(cook)
-            .bind(t)
-            .execute(&mut *tx)
-            .await?;
             sqlx::query("update wake_targets set fire_id = $2, projects = $3 where id = $1")
                 .bind(t)
                 .bind(fire)
@@ -445,8 +495,8 @@ async fn ensure_worker(db: &PgPool, sp: Spec) -> Result<Value> {
         }
         None => {
             sqlx::query_scalar(
-                "insert into wake_targets (agent_id, type, projects, labels, config, fire_id)
-                 values ($1, 'relay', $2, '{}', '{}', $3) returning id",
+                "insert into wake_targets (agent_id, type, projects, labels, config, fire_id, worker_managed)
+                 values ($1, 'relay', $2, '{}', '{}', $3, true) returning id",
             )
             .bind(cook)
             .bind(vec![sp.pot.clone()])
@@ -466,6 +516,14 @@ async fn ensure_worker(db: &PgPool, sp: Spec) -> Result<Value> {
         .await?;
         tokens.push(admin::mint_token(&mut tx, id, "worker", None).await?);
     }
+    // the agent's own token: bound to the pot, so it works on the pot's MCP URL only (not on REST,
+    // not on another pot). The unscoped cook token goes to the relay (REST: `station add`).
+    let mcp_token = admin::mint_token(&mut tx, cook, "worker-mcp", None).await?;
+    sqlx::query("update tokens set pot_id = $2 where token_hash = $1")
+        .bind(crate::auth::sha256(mcp_token.as_bytes()))
+        .bind(sp.project_id)
+        .execute(&mut *tx)
+        .await?;
     let created = row.is_none();
     match row {
         Some((id, _, _)) => {
@@ -505,7 +563,7 @@ async fn ensure_worker(db: &PgPool, sp: Spec) -> Result<Value> {
     Ok(json!({
         "pool": sp.pool.as_ref().map(|p| p.name.clone()),
         "worker": sp.worker,
-        "cook": sp.cook, "cook_token": tokens[0],
+        "cook": sp.cook, "cook_token": tokens[0], "mcp_token": mcp_token,
         "fire": sp.fire, "fire_token": tokens[1],
         "target": target,
         "team": sp.team, "pot": sp.pot,
@@ -561,7 +619,7 @@ async fn managed_pool(c: &mut PgConnection, who: &Principal, name: &str) -> Resu
 /// `POST /workers/mint`. Signed by a pool: `{"worker": "3"}`. By a person: `{"pool": "farm", "worker": "3"}`
 /// for a pool they own, or `{"team": "acme", "pot": "PAY", "name": "ocw-1", "agent_kind"?, "max_leases"?}`
 /// for a worker of their own with no pool (the cook is `name`, its fire `name-fire`).
-/// Answers the worker's cook and fire with one fresh token each (see [`ensure_worker`]).
+/// Answers the worker's cook and fire with a fresh token each, and the cook's pot-bound `mcp_token` for its agent (see [`ensure_worker`]).
 pub async fn mint(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
@@ -577,6 +635,7 @@ pub async fn mint(
                 &s(&b, "worker").ok_or_else(|| Error::Invalid("worker is required".into()))?,
             )?;
             let mut c = state.db.acquire().await?;
+            pool_owner_active(&mut c, &pool).await?;
             let (team, pot) = pool_where(&mut c, &pool).await?;
             pool_spec(pool, team, pot, &worker)?
         }
@@ -683,8 +742,8 @@ pub async fn retire(
                     let pool = managed_pool(&mut c, &p, &name).await?;
                     let worker = s(&b, "worker")
                         .ok_or_else(|| Error::Invalid("worker is required".into()))?;
-                    let owner = user_by_id(&mut c, pool.owner_id).await?;
-                    (Some(pool), owner, worker)
+                    // the person who manages the pool retires, so a disabled owner does not block cleanup
+                    (Some(pool), p, worker)
                 }
                 None => {
                     let worker = s(&b, "name")
@@ -894,9 +953,10 @@ pub async fn delete_pool(db: &PgPool, p: &Principal, name: &str, force: bool) ->
             if workers.len() == 1 { "" } else { "s" }
         )));
     }
-    let owner = user_by_id(&mut *db.acquire().await?, pool.owner_id).await?;
+    // retired as the person cleaning up (the owner, or an admin), so a pool whose owner was disabled
+    // can still be removed with its workers
     for w in &workers {
-        Box::pin(retire_worker(db, &owner, Some(&pool), w)).await?;
+        Box::pin(retire_worker(db, &who, Some(&pool), w)).await?;
     }
     sqlx::query("delete from worker_pools where id = $1")
         .bind(pool.id)
@@ -1064,22 +1124,64 @@ mod tests {
     fn signing_string_is_exact() {
         let m = signing_string(
             "post",
-            "/api/v1/workers/mint",
+            "corn.example.com",
+            "/workers/mint",
             "farm",
             1_700_000_000,
             "n0nce-abc123",
             BODY.as_bytes(),
         );
         let want = format!(
-            "corntchap-worker-v1\nPOST\n/api/v1/workers/mint\nfarm\n1700000000\nn0nce-abc123\n{}",
+            "corntchap-worker-v1\nPOST\ncorn.example.com\n/workers/mint\nfarm\n1700000000\nn0nce-abc123\n{}",
             hex::encode(auth::sha256(BODY.as_bytes()))
         );
         assert_eq!(m, want);
         // the empty body hashes to the well-known digest
         assert!(
-            signing_string("GET", "/x", "p", 1, "nonce-123", b"")
+            signing_string("GET", "h", "/x", "p", 1, "nonce-123", b"")
                 .ends_with("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
+    }
+
+    #[test]
+    fn the_plan_test_vector_signs() {
+        // docs/plans/workers.md: the same seed, string and signature
+        let seed: [u8; 32] = hex::decode(SEED_HEX).unwrap().try_into().unwrap();
+        let key = SigningKey::from_bytes(&seed);
+        let m = signing_string(
+            "POST",
+            "corn.example.com",
+            "/workers/mint",
+            "farm",
+            1_700_000_000,
+            "n0nce-abc123",
+            BODY.as_bytes(),
+        );
+        assert_eq!(
+            hex::encode(key.sign(m.as_bytes()).to_bytes()),
+            "ecdcf6e65b13b7aab6b5e3230ebc91ac8e9aa2c7fd99b1b858724957823661aa92d85e264b28855200f2b7228508800bba4731bbfd065ad15f1366872a88fb04"
+        );
+    }
+
+    #[test]
+    fn server_identity_and_api_path() {
+        assert_eq!(
+            server_identity("https://Corn.Example.com/").as_deref(),
+            Some("corn.example.com")
+        );
+        // a default port is the same server; another port is another one
+        assert_eq!(
+            server_identity("https://corn.example.com:443").as_deref(),
+            Some("corn.example.com")
+        );
+        assert_eq!(
+            server_identity("http://127.0.0.1:8080/prefix").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(server_identity("not a url"), None);
+        assert_eq!(api_path("/api/v1/workers/mint"), "/workers/mint");
+        assert_eq!(api_path("/corntchap/api/v1/workers/mint"), "/workers/mint");
+        assert_eq!(api_path("/workers/mint"), "/workers/mint");
     }
 
     #[test]
@@ -1089,7 +1191,8 @@ mod tests {
         let public = key.verifying_key().to_bytes();
         let m = signing_string(
             "POST",
-            "/api/v1/workers/mint",
+            "corn.example.com",
+            "/workers/mint",
             "farm",
             1_700_000_000,
             "n0nce-abc123",
@@ -1098,6 +1201,12 @@ mod tests {
         let sig = key.sign(m.as_bytes()).to_bytes();
         assert!(verify(&public, &m, &sig));
         assert!(!verify(&public, &m.replace("farm", "farn"), &sig));
+        // a signature for one server is no good at another
+        assert!(!verify(
+            &public,
+            &m.replace("corn.example", "evil.example"),
+            &sig
+        ));
         let mut bad = sig;
         bad[0] ^= 1;
         assert!(!verify(&public, &m, &bad));

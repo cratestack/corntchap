@@ -32,7 +32,7 @@ type StationView {
   ended_at String?
   /// The wake target type of a cloud run: claude-routine, devin, coder, webhook or github-comment.
   target_type String?
-  /// The fire (relay) that serves this session: its wakes reach only that fire. Absent: unbound, any fire of the cook's owner serves it (it binds itself to the fire after that fire's first successful run).
+  /// The fire (relay) that serves this session: its wakes reach only that fire. Absent: unbound, so the fires of the cook's bound relay targets serve it, else every non-dedicated fire of its owner (the first of them that runs a wake for it binds it).
   fire String?
   /// The bound fire is lit (seen in the last five minutes, not put out). False when unbound.
   fire_lit Boolean

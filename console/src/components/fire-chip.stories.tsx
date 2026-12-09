@@ -15,7 +15,7 @@ export const Lit: Story = { args: { fire: "build-3-fire", lit: true } };
 /** Bound to a fire nobody has heard from lately. */
 export const Dark: Story = { args: { fire: "build-3-fire", lit: false } };
 
-/** Not bound: every fire of the owner is woken, so the console warns. */
+/** Not bound: every non-dedicated fire of the owner is woken, so the console warns. */
 export const AnyFire: Story = { args: { fire: null, station: "st_a1b2c3d4e5" } };
 
 /** On a relay wake target, where the fire's state is not known. */

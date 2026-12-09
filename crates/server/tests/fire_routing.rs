@@ -452,46 +452,80 @@ async fn a_station_whose_fire_is_lit_is_woken_first() {
     assert_eq!(pick().await["id"], json!(any));
 }
 
+/// A worker of the owner: its cook and its own (dedicated) fire. Returns the fire and the cook's token.
+async fn worker(w: &World, name: &str) -> (Fire, String) {
+    let (st, m) = w
+        .app
+        .post(
+            &w.root,
+            "/workers/mint",
+            json!({"team": "acme", "pot": "PAY", "name": name}),
+        )
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let token = m["fire_token"].as_str().unwrap().to_string();
+    let (_, me) = w.app.get(&token, "/relay/me").await;
+    (
+        Fire {
+            name: format!("{name}-fire"),
+            token,
+            id: me["id"].as_str().unwrap().to_string(),
+        },
+        m["cook_token"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn report(
+    w: &World,
+    fire: &Fire,
+    agent: &str,
+    exit: i32,
+    station: Option<&str>,
+) -> (u16, Value) {
+    let mut b = json!({"agent": agent, "project": "PAY", "event": "finished", "exit_code": exit});
+    if let Some(s) = station {
+        b["station"] = json!(s);
+    }
+    w.app.post(&fire.token, "/relay/runs", b).await
+}
+
 #[tokio::test]
-async fn a_first_successful_run_adopts_an_unbound_station() {
+async fn a_first_successful_run_adopts_an_unbound_station_that_was_woken_through_the_fire() {
     let w = world().await;
     let (fa, fb) = (w.fire("fa").await, w.fire("fb").await);
+    // doug's unbound relay target: its wakes are a broadcast to the owner's fires
+    w.target(None).await;
     let s1 = w.station("ses_1", None).await;
-    let run = |fire: &Fire, exit: i32, station: &str| {
-        let (app, token, station) = (&w.app, fire.token.clone(), station.to_string());
-        async move {
-            let (st, v) = app
-                .post(
-                    &token,
-                    "/relay/runs",
-                    json!({"agent": "doug", "project": "PAY", "event": "finished", "exit_code": exit, "station": station}),
-                )
-                .await;
-            assert_eq!(st, 200, "{v}");
-            v
-        }
-    };
     let bound = || async {
         let (_, list) = w.app.get(&w.doug, "/stations").await;
         list[0]["fire"].clone()
     };
-    // a failed run binds nothing; neither does one that names no station
-    assert_eq!(run(&fa, 1, &s1).await["adopted"], false);
+    // no wake has named the station yet: nothing to adopt, whatever the exit code
+    let (st, v) = report(&w, &fa, "doug", 0, Some(&s1)).await;
+    assert_eq!((st, &v["adopted"]), (200, &json!(false)), "{v}");
     assert_eq!(bound().await, Value::Null);
-    let (st, _) = w
-        .app
-        .post(
-            &fa.token,
-            "/relay/runs",
-            json!({"agent": "doug", "project": "PAY", "event": "finished", "exit_code": 0}),
-        )
-        .await;
+    // a wake names it (broadcast)
+    let wake = w.message(&s1).await;
+    assert!(wake["fires"].is_null(), "{wake}");
+    // a failed run binds nothing; neither does one that names no station
+    assert_eq!(
+        report(&w, &fa, "doug", 1, Some(&s1)).await.1["adopted"],
+        false
+    );
+    assert_eq!(bound().await, Value::Null);
+    let (st, _) = report(&w, &fa, "doug", 0, None).await;
     assert_eq!(st, 200);
     assert_eq!(bound().await, Value::Null);
     // the first success binds it; a later one from another fire does not move it
-    assert_eq!(run(&fa, 0, &s1).await["adopted"], true);
+    assert_eq!(
+        report(&w, &fa, "doug", 0, Some(&s1)).await.1["adopted"],
+        true
+    );
     assert_eq!(bound().await, json!("fa"));
-    assert_eq!(run(&fb, 0, &s1).await["adopted"], false);
+    assert_eq!(
+        report(&w, &fb, "doug", 0, Some(&s1)).await.1["adopted"],
+        false
+    );
     assert_eq!(bound().await, json!("fa"));
     // a fire adopts only stations of its own owner
     w.app.add_user("alice").await;
@@ -505,16 +539,100 @@ async fn a_first_successful_run_adopts_an_unbound_station() {
         id: String::new(),
     };
     let s2 = w.station("ses_2", None).await;
-    let (st, _) = w
-        .app
-        .post(
-            &af.token,
-            "/relay/runs",
-            json!({"agent": "doug", "project": "PAY", "event": "finished", "exit_code": 0, "station": s2}),
-        )
-        .await;
+    let (st, _) = report(&w, &af, "doug", 0, Some(&s2)).await;
     assert_eq!(st, 404, "alice's fire does not know doug");
     let _ = af.name;
+}
+
+#[tokio::test]
+async fn a_wake_routed_elsewhere_gives_a_fire_no_claim_on_the_station() {
+    let w = world().await;
+    let (fa, fb) = (w.fire("fa").await, w.fire("fb").await);
+    // the wake lists fa only (a target bound to it), so fb has no claim on the unbound station
+    w.target(Some("fa")).await;
+    let s1 = w.station("ses_1", None).await;
+    let wake = w.message(&s1).await;
+    assert_eq!(wake["fires"], json!([fa.id]), "{wake}");
+    assert_eq!(
+        report(&w, &fb, "doug", 0, Some(&s1)).await.1["adopted"],
+        false
+    );
+    assert_eq!(
+        report(&w, &fa, "doug", 0, Some(&s1)).await.1["adopted"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_workers_fire_gets_only_what_lists_it() {
+    let w = world().await;
+    let fa = w.fire("fa").await;
+    let (wf, wk_cook) = worker(&w, "wk").await;
+    w.target(None).await;
+    let s1 = w.station("ses_1", None).await;
+    let (ta, tw) = (
+        Tap::open(&w.app, &fa, None).await,
+        Tap::open(&w.app, &wf, None).await,
+    );
+    // a broadcast wake for the owner's cook: the ordinary fire gets it, the worker's does not
+    let wake = w.message(&s1).await;
+    assert!(wake["fires"].is_null(), "{wake}");
+    assert!(ta.got_wake().await);
+    assert!(tw.stays_quiet().await, "a dedicated fire gets no broadcast");
+    // nor a replay of the broadcast
+    let rw = Tap::open(&w.app, &wf, Some("0")).await;
+    assert!(
+        rw.stays_quiet().await,
+        "a dedicated fire replays no broadcast"
+    );
+    let ra = Tap::open(&w.app, &fa, Some("0")).await;
+    assert!(ra.got_wake().await);
+    // a wake for the worker's own cook lists its fire: it gets that one, the other fire does not
+    let wake = w.message("wk").await;
+    assert_eq!(wake["fires"], json!([wf.id]), "{wake}");
+    assert!(tw.got_wake().await);
+    let seen = ta.0.lock().unwrap().matches("event: wake").count();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(ta.0.lock().unwrap().matches("event: wake").count(), seen);
+    // the worker's fire cannot report a run, or adopt a session, of the owner's other cooks
+    assert_eq!(report(&w, &wf, "doug", 0, Some(&s1)).await.0, 404);
+    let (_, list) = w.app.get(&w.doug, "/stations").await;
+    assert_eq!(list[0]["fire"], Value::Null);
+    // its cook may point its sessions at its own fire only
+    let reg = |fire: &'static str| {
+        let (app, tok) = (&w.app, wk_cook.clone());
+        async move {
+            app.post(
+                &tok,
+                "/stations",
+                json!({"project": "PAY", "runtime": "opencode", "session": "ses_w", "fire": fire}),
+            )
+            .await
+        }
+    };
+    assert_eq!(reg("fa").await.0, 403, "not the owner's other fire");
+    let (st, v) = reg("wk-fire").await;
+    assert_eq!((st, &v["fire"]), (200, &json!("wk-fire")), "{v}");
+    // and its own run reports count
+    assert_eq!(report(&w, &wf, "wk", 0, None).await.0, 200);
+}
+
+#[tokio::test]
+async fn registering_with_the_unbind_marker_unbinds_a_bound_station() {
+    let w = world().await;
+    let _fa = w.fire("fa").await;
+    let s1 = w.station("ses_1", Some("fa")).await;
+    let fire_of = || async {
+        let (_, list) = w.app.get(&w.doug, "/stations").await;
+        list[0]["fire"].clone()
+    };
+    assert_eq!(fire_of().await, json!("fa"));
+    // re-registering without a fire keeps the binding
+    assert_eq!(w.station("ses_1", None).await, s1);
+    assert_eq!(fire_of().await, json!("fa"));
+    // the marker (station add --no-fire) unbinds it
+    assert_eq!(w.station("ses_1", Some(stations::UNBIND_FIRE)).await, s1);
+    assert_eq!(fire_of().await, Value::Null);
 }
 
 #[tokio::test]

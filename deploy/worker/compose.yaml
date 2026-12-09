@@ -29,12 +29,16 @@ services:
       WORKER_LLM_BASE_URL: ${WORKER_LLM_BASE_URL:?set WORKER_LLM_BASE_URL}
       WORKER_LLM_API_KEY_FILE: /run/secrets/llm_key
       WORKER_MODEL: ${WORKER_MODEL:?set WORKER_MODEL}
-    secrets: [pool_key, llm_key, git_credentials]
+    secrets:
+      - source: pool_key
+        mode: 0400   # root only: the entrypoint refuses to start when the pool key is readable by other users
+      - llm_key
+      - git_credentials
     volumes:
       - state:/state
       - workspace:/workspace
     cap_drop: [ALL]
-    cap_add: [SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE] # root only mints and chowns, then drops to uid 10001
+    cap_add: [SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE] # root mints (as uid 10003), hands files to their owners, and starts OpenCode (10001) and the relay (10002)
     security_opt: ["no-new-privileges:true"]
     stop_grace_period: 20s
 secrets:

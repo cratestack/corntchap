@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 
 /**
  * The fire that serves a station or a relay wake target. Bound: the fire's name (saffron and pulsing when it is lit),
- * linking to its page. Unbound: "any fire", a warning, because every fire of the owner is woken for it until one of
+ * linking to its page. Unbound: "unbound", a warning, because every non-dedicated fire of the owner is woken for it until one of
  * them runs it and binds it.
  */
 export function FireChip({ fire, lit, station, className }: { fire?: string | null | undefined; lit?: boolean | undefined; station?: string | undefined; className?: string | undefined }) {
@@ -12,10 +12,10 @@ export function FireChip({ fire, lit, station, className }: { fire?: string | nu
     return (
       <span
         className={cn("inline-flex items-center gap-1 rounded-full border border-destructive/40 px-2 py-px text-[11px] font-medium text-destructive", className)}
-        title={`Not bound to a fire: every fire of its owner is woken for it, and the first one that runs it binds it.${station ? ` Pin it now: corntchap-cli station bind ${station}` : ""}`}
+        title={`Not bound to a fire: the fires of its cook's bound relay targets, else every non-dedicated fire of its owner, are woken for it, and the first one that runs it binds it.${station ? ` Pin it now: corntchap-cli station bind ${station}` : ""}`}
       >
         <TriangleAlert className="size-3 shrink-0" aria-hidden="true" />
-        any fire
+        unbound
       </span>
     );
   }

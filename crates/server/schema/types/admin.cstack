@@ -126,7 +126,7 @@ type WakeTargetView {
   target String?
   /// The page of the latest session this target started (claude-routine and devin), when there is one.
   session_url String?
-  /// relay: the fire this target is bound to (its wakes reach only that fire). Absent: any fire of the cook's owner.
+  /// relay: the fire this target is bound to (its wakes reach only that fire). Absent: unbound, so every non-dedicated fire of the cook's owner (a worker's own fire is dedicated and never gets such a wake).
   fire String?
 }
 

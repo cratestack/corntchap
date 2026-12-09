@@ -604,7 +604,7 @@ pub fn stations_table(v: &Value) -> String {
                 match x["fire"].as_str() {
                     Some(f) if x["fire_lit"] == true => plain(f),
                     Some(f) => plain(format!("{f} (dark)")),
-                    None => dim_cell("any fire"),
+                    None => dim_cell("unbound"),
                 },
                 plain({
                     let w = x["label"]

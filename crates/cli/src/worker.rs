@@ -166,17 +166,42 @@ pub fn parse_private_key(text: &str) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
+/// The pool key from a file, from standard input (`-`) or from an inherited descriptor
+/// (`/dev/fd/N`, which reads like any file). A container or installer that runs `worker mint` as an
+/// unprivileged user hands the key over that way (`--key - < pool.key`), so the key file itself
+/// never has to be readable by the user the CLI runs as.
 fn load_key(path: &Path) -> Result<SigningKey> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| usage(format!("cannot read the pool key {}: {e}", path.display())))?;
+    let text = if path == Path::new("-") {
+        let mut t = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut t)
+            .map_err(|e| usage(format!("cannot read the pool key from standard input: {e}")))?;
+        t
+    } else {
+        fs::read_to_string(path)
+            .map_err(|e| usage(format!("cannot read the pool key {}: {e}", path.display())))?
+    };
     parse_private_key(&text).map_err(|e| usage(format!("{}: {e:#}", path.display())))
 }
 
 // ---------------------------------------------------------------- signing
 
-/// `corntchap-worker-v1\n{METHOD}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}`
+/// The identity of a server in a signed request: the lower-cased host of its URL, with the port when
+/// it is not the scheme's default (`corn.example.com`, `127.0.0.1:8080`). The server compares it with
+/// the host of its own `PUBLIC_URL`, so a signature for one server is no good at another.
+pub fn server_identity(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url.trim()).ok()?;
+    let host = u.host_str()?.to_ascii_lowercase();
+    Some(match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    })
+}
+
+/// `corntchap-worker-v1\n{METHOD}\n{host}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}` with
+/// `host` the [`server_identity`] and `path` relative to the API root (`/workers/mint`).
 pub fn signing_string(
     method: &str,
+    host: &str,
     path: &str,
     pool: &str,
     ts: i64,
@@ -184,23 +209,25 @@ pub fn signing_string(
     body: &[u8],
 ) -> String {
     format!(
-        "corntchap-worker-v1\n{}\n{path}\n{pool}\n{ts}\n{nonce}\n{}",
+        "corntchap-worker-v1\n{}\n{host}\n{path}\n{pool}\n{ts}\n{nonce}\n{}",
         method.to_ascii_uppercase(),
         hex::encode(Sha256::digest(body))
     )
 }
 
 /// The `Authorization` header value of a signed request.
+#[allow(clippy::too_many_arguments)]
 pub fn authorization(
     key: &SigningKey,
     method: &str,
+    host: &str,
     path: &str,
     pool: &str,
     ts: i64,
     nonce: &str,
     body: &[u8],
 ) -> String {
-    let m = signing_string(method, path, pool, ts, nonce, body);
+    let m = signing_string(method, host, path, pool, ts, nonce, body);
     let sig = key.sign(m.as_bytes()).to_bytes();
     format!(
         "CT-Ed25519 pool={pool},ts={ts},nonce={nonce},sig={}",
@@ -228,7 +255,7 @@ fn http_error(status: reqwest::StatusCode, v: &Value, text: &str) -> anyhow::Err
     }
 }
 
-/// POST `body` to `/api/v1{path}` signed with the pool key.
+/// POST `body` to `/api/v1{path}` signed with the pool key (`path` relative to the API root).
 async fn signed_post(
     server: &str,
     pool: &str,
@@ -237,15 +264,14 @@ async fn signed_post(
     body: &Value,
 ) -> Result<Value> {
     let url = format!("{}/api/v1{path}", server.trim_end_matches('/'));
-    let signed_path = reqwest::Url::parse(&url)
-        .map_err(|e| usage(format!("bad server URL {server}: {e}")))?
-        .path()
-        .to_string();
+    let host = server_identity(server)
+        .ok_or_else(|| usage(format!("bad server URL {server}: it has no host")))?;
     let body = serde_json::to_vec(body)?;
     let header = authorization(
         key,
         "POST",
-        &signed_path,
+        &host,
+        path,
         pool,
         chrono::Utc::now().timestamp(),
         &random_hex(16)?,
@@ -332,15 +358,25 @@ pub struct WorkerFile {
     pub target: Option<String>,
     #[serde(default)]
     pub minted_at: String,
+    /// Where `cook.token` and `opencode.json` were written, when not next to this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_dir: Option<String>,
 }
 
-const MINTED_FILES: [&str; 5] = [
-    "credentials.toml",
-    "cook.token",
-    "config.toml",
-    "opencode.json",
-    "worker.json",
-];
+/// What `worker mint` writes into the config directory, the relay's: both tokens, the relay's
+/// `[[target]]` and what it recorded about the worker. The fire token is in here only.
+const RELAY_FILES: [&str; 3] = ["credentials.toml", "config.toml", "worker.json"];
+/// What it writes into the agent directory (the config directory unless `--agent-dir` says
+/// otherwise): the cook token and OpenCode's config, which are all the agent's OpenCode needs.
+const AGENT_FILES: [&str; 2] = ["cook.token", "opencode.json"];
+
+fn minted_files() -> Vec<&'static str> {
+    RELAY_FILES
+        .iter()
+        .chain(AGENT_FILES.iter())
+        .copied()
+        .collect()
+}
 
 /// The worker this config directory was minted for, if any.
 pub fn local_worker() -> Option<WorkerFile> {
@@ -357,6 +393,11 @@ pub struct RuntimeArgs {
     /// Where the files go (default: the CLI's config directory, CORNTCHAP_CONFIG_DIR).
     #[arg(long)]
     pub dir: Option<PathBuf>,
+    /// Where `cook.token` and `opencode.json` go (default: --dir). Give the agent's OpenCode a
+    /// directory of its own when it runs as another user than the relay: the relay's `credentials.toml`
+    /// (with the fire token, which acts for the worker's owner) then stays out of the agent's reach.
+    #[arg(long)]
+    pub agent_dir: Option<PathBuf>,
     /// The worker's OpenCode server (`config.toml`'s `[[target]]` url).
     #[arg(long, default_value = "http://127.0.0.1:4096")]
     pub opencode_url: String,
@@ -380,6 +421,13 @@ pub struct RuntimeArgs {
 impl RuntimeArgs {
     fn dir(&self) -> PathBuf {
         self.dir.clone().unwrap_or_else(config_dir)
+    }
+    /// The agent directory: the flag, else the one worker.json recorded, else the config directory.
+    fn agent_dir(&self, recorded: Option<&str>) -> PathBuf {
+        self.agent_dir
+            .clone()
+            .or_else(|| recorded.map(PathBuf::from))
+            .unwrap_or_else(|| self.dir())
     }
 }
 
@@ -439,11 +487,16 @@ pub fn config_toml(w: &WorkerFile, ra: &RuntimeArgs) -> String {
     t
 }
 
-fn write_runtime_files(dir: &Path, w: &WorkerFile, ra: &RuntimeArgs) -> Result<()> {
+fn write_runtime_files(
+    dir: &Path,
+    agent_dir: &Path,
+    w: &WorkerFile,
+    ra: &RuntimeArgs,
+) -> Result<()> {
     write_private(&dir.join("config.toml"), &config_toml(w, ra))?;
-    let oc = opencode_json(w, &dir.join("cook.token"), ra);
+    let oc = opencode_json(w, &agent_dir.join("cook.token"), ra);
     write_private(
-        &dir.join("opencode.json"),
+        &agent_dir.join("opencode.json"),
         &(serde_json::to_string_pretty(&oc)? + "\n"),
     )
 }
@@ -465,7 +518,7 @@ pub enum WorkerCmd {
     #[command(subcommand)]
     Pool(PoolCmd),
     /// Mint a worker: its cook, its fire, fresh tokens for both, and the files it runs from
-    /// (credentials.toml, cook.token, config.toml, opencode.json, worker.json, all 0600).
+    /// (credentials.toml, config.toml, worker.json in --dir; cook.token, opencode.json in --agent-dir, default --dir; all 0600).
     /// Signed with the pool key (--pool --key --worker), or as yourself: --pool --worker for a pool
     /// you own, or --team --pot --name for a worker with no pool. Minting again rotates the tokens.
     /// Exit codes: 0 ok, 2 usage, 3 auth, 4 pool full, 5 OpenCode.
@@ -814,6 +867,7 @@ fn valid_id(what: &str, v: &str) -> Result<()> {
 
 async fn mint(a: MintArgs) -> Result<()> {
     let dir = a.rt.dir();
+    let agent_dir = a.rt.agent_dir(None);
     let server = server_of(a.server.as_deref())?;
     // who mints what
     let (who, body, pool_name, worker_id) = match (&a.pool, &a.key) {
@@ -871,7 +925,10 @@ async fn mint(a: MintArgs) -> Result<()> {
         && !a.force
     {
         let same = h.pool == pool_name && h.worker == worker_id && h.server == server;
-        if same && MINTED_FILES.iter().all(|f| dir.join(f).is_file()) {
+        if same
+            && RELAY_FILES.iter().all(|f| dir.join(f).is_file())
+            && AGENT_FILES.iter().all(|f| agent_dir.join(f).is_file())
+        {
             if a.json {
                 crate::out(
                     &json!({"created": false, "minted": false, "worker": h.worker,
@@ -911,8 +968,9 @@ async fn mint(a: MintArgs) -> Result<()> {
 
     let r = who.post("/workers/mint", body).await?;
     let field = |k: &str| r[k].as_str().unwrap_or_default().to_string();
-    let (cook_token, fire_token) = (field("cook_token"), field("fire_token"));
-    if cook_token.is_empty() || fire_token.is_empty() {
+    let (cook_token, fire_token, mcp_token) =
+        (field("cook_token"), field("fire_token"), field("mcp_token"));
+    if cook_token.is_empty() || fire_token.is_empty() || mcp_token.is_empty() {
         return Err(anyhow!(
             "the server's answer has no tokens: is it a 1a server?"
         ));
@@ -929,6 +987,7 @@ async fn mint(a: MintArgs) -> Result<()> {
         max_leases: r["max_leases"].as_i64().unwrap_or(1),
         target: r["target"].as_str().map(String::from),
         minted_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        agent_dir: (agent_dir != dir).then(|| abs(&agent_dir).display().to_string()),
     };
     // the tokens are rotated server-side already: write everything, the done-marker last
     let creds = Credentials {
@@ -940,8 +999,10 @@ async fn mint(a: MintArgs) -> Result<()> {
         &dir.join("credentials.toml"),
         &toml::to_string_pretty(&creds)?,
     )?;
-    write_private(&dir.join("cook.token"), &cook_token)?;
-    write_runtime_files(&dir, &w, &a.rt)?;
+    // the agent's file holds the pot-bound token (the pot's MCP URL only); the unscoped cook token
+    // stays in credentials.toml, the relay's
+    write_private(&agent_dir.join("cook.token"), &mcp_token)?;
+    write_runtime_files(&dir, &agent_dir, &w, &a.rt)?;
     write_private(
         &dir.join("worker.json"),
         &(serde_json::to_string_pretty(&w)? + "\n"),
@@ -951,7 +1012,7 @@ async fn mint(a: MintArgs) -> Result<()> {
         crate::out(
             &json!({"created": created, "minted": true, "pool": w.pool, "worker": w.worker,
             "cook": w.cook, "fire": w.fire, "team": w.team, "pot": w.pot, "dir": abs(&dir),
-            "files": MINTED_FILES}),
+            "files": minted_files()}),
         );
     } else {
         ok_line(format!(
@@ -983,15 +1044,16 @@ fn opencode_config(rt: RuntimeArgs, stdout: bool) -> Result<()> {
             dir.display()
         ))
     })?;
+    let agent_dir = rt.agent_dir(w.agent_dir.as_deref());
     if stdout {
-        let oc = opencode_json(&w, &dir.join("cook.token"), &rt);
+        let oc = opencode_json(&w, &agent_dir.join("cook.token"), &rt);
         println!("{}", serde_json::to_string_pretty(&oc)?);
         return Ok(());
     }
-    write_runtime_files(&dir, &w, &rt)?;
+    write_runtime_files(&dir, &agent_dir, &w, &rt)?;
     ok_line(format!(
         "wrote {} and {}",
-        dir.join("opencode.json").display(),
+        agent_dir.join("opencode.json").display(),
         dir.join("config.toml").display()
     ));
     Ok(())
@@ -1005,12 +1067,13 @@ async fn retire(a: RetireArgs) -> Result<()> {
         (None, Some(l)) => l.server.clone(),
         (None, None) => server_of(None)?,
     };
-    let (who, body, label, signed) = if let Some(name) = &a.name {
+    let (who, body, label, signed, pool_name) = if let Some(name) = &a.name {
         (
             Who::Person(person(&server)?),
             json!({"name": name}),
             name.clone(),
             false,
+            None,
         )
     } else {
         let pool = a
@@ -1033,12 +1096,14 @@ async fn retire(a: RetireArgs) -> Result<()> {
                 json!({"worker": worker}),
                 format!("{worker} of {pool}"),
                 true,
+                Some(pool.clone()),
             ),
             None => (
                 Who::Person(person(&server)?),
                 json!({"pool": pool, "worker": worker}),
                 format!("{worker} of {pool}"),
                 false,
+                Some(pool.clone()),
             ),
         }
     };
@@ -1049,12 +1114,20 @@ async fn retire(a: RetireArgs) -> Result<()> {
         }
     }
     let r = who.post("/workers/retire", body).await?;
-    // forget the local files when they were this worker's
+    // forget the local files only when they are this very worker's: the pool, the worker and the
+    // server must all match what worker.json says, so retiring another worker (or the same id at
+    // another server) never deletes the files of the one this directory holds
     if let Some(l) = &local
         && r["worker"].as_str() == Some(l.worker.as_str())
+        && pool_name == l.pool
+        && same_server(who.server(), &l.server)
     {
-        for f in MINTED_FILES {
+        let agent_dir = l.agent_dir.as_deref().map(PathBuf::from);
+        for f in RELAY_FILES {
             let _ = fs::remove_file(dir.join(f));
+        }
+        for f in AGENT_FILES {
+            let _ = fs::remove_file(agent_dir.as_deref().unwrap_or(&dir).join(f));
         }
     }
     if a.json {
@@ -1068,6 +1141,13 @@ async fn retire(a: RetireArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The same server, whatever trailing slash or letter case the URL was written with.
+fn same_server(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
 }
 
 fn workers_table(v: &Value) -> String {
@@ -1181,7 +1261,8 @@ mod tests {
         );
         let m = signing_string(
             "POST",
-            "/api/v1/workers/mint",
+            "corn.example.com",
+            "/workers/mint",
             "farm",
             1_700_000_000,
             "n0nce-abc123",
@@ -1189,17 +1270,18 @@ mod tests {
         );
         assert_eq!(
             m,
-            "corntchap-worker-v1\nPOST\n/api/v1/workers/mint\nfarm\n1700000000\nn0nce-abc123\nc42e574057cff1aad8ee6273ac719a6c5c70cf6e338516300eeeaf34da7819b0"
+            "corntchap-worker-v1\nPOST\ncorn.example.com\n/workers/mint\nfarm\n1700000000\nn0nce-abc123\nc42e574057cff1aad8ee6273ac719a6c5c70cf6e338516300eeeaf34da7819b0"
         );
         let sig = key.sign(m.as_bytes()).to_bytes();
         assert_eq!(
             hex::encode(sig),
-            "d5fca5133cd0ffb8b196abed05a7f5f51456c2a7cf2b365da5261ad2945caee47b01c53e987c414c5e5a03a009f79388d0a232ae10e8ba5b9f01bf20ca9c4e01"
+            "ecdcf6e65b13b7aab6b5e3230ebc91ac8e9aa2c7fd99b1b858724957823661aa92d85e264b28855200f2b7228508800bba4731bbfd065ad15f1366872a88fb04"
         );
         let h = authorization(
             &key,
             "post",
-            "/api/v1/workers/mint",
+            "corn.example.com",
+            "/workers/mint",
             "farm",
             1_700_000_000,
             "n0nce-abc123",
@@ -1207,8 +1289,25 @@ mod tests {
         );
         assert_eq!(
             h,
-            "CT-Ed25519 pool=farm,ts=1700000000,nonce=n0nce-abc123,sig=1fylEzzQ_7ixlqvtBaf19RRWwqfPKzZdpSYa0pRcruR7AcU-mHxBTF5aA6AJ95OI0KIyrhDoulufAb8gypxOAQ"
+            "CT-Ed25519 pool=farm,ts=1700000000,nonce=n0nce-abc123,sig=7Nz25lsTt6q2teMjDryRrI6aosf9mbG4WHJJV4I2YaqS2F4mSyiFUgDytyKFCIALukcxu_0GWtFfE2aHKoj7BA"
         );
+    }
+
+    #[test]
+    fn the_server_identity_is_the_host_of_the_url() {
+        assert_eq!(
+            server_identity("https://Corn.Example.com/").as_deref(),
+            Some("corn.example.com")
+        );
+        assert_eq!(
+            server_identity("https://corn.example.com:443/x").as_deref(),
+            Some("corn.example.com")
+        );
+        assert_eq!(
+            server_identity("http://127.0.0.1:8080/prefix").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert_eq!(server_identity("nonsense"), None);
     }
 
     #[test]
@@ -1269,6 +1368,7 @@ mod tests {
     fn rt(dir: &Path) -> RuntimeArgs {
         RuntimeArgs {
             dir: Some(dir.to_path_buf()),
+            agent_dir: None,
             opencode_url: "http://127.0.0.1:4096".into(),
             opencode_password_env: Some("OPENCODE_SERVER_PASSWORD".into()),
             model: Some("qwen3-coder".into()),
@@ -1291,6 +1391,7 @@ mod tests {
             max_leases: 1,
             target: None,
             minted_at: "2026-12-09T00:00:00Z".into(),
+            agent_dir: None,
         }
     }
 
@@ -1395,7 +1496,7 @@ mod tests {
     }
 
     fn mint_answer() -> Value {
-        json!({"pool": "farm", "worker": "3", "cook": "farm-3", "cook_token": "ct_cook",
+        json!({"pool": "farm", "worker": "3", "cook": "farm-3", "cook_token": "ct_cook", "mcp_token": "ct_mcp",
                "fire": "farm-3-fire", "fire_token": "ct_fire", "target": "t-1", "team": "acme",
                "pot": "PAY", "agent_kind": "opencode", "max_leases": 1, "created": true})
     }
@@ -1442,9 +1543,13 @@ mod tests {
         assert_eq!(parts["pool"], "farm");
         let ts: i64 = parts["ts"].parse().unwrap();
         assert!((chrono::Utc::now().timestamp() - ts).abs() < 30);
+        // the head names the request path with its API prefix; what is signed is the host of the
+        // server URL and the path from the API root
+        assert!(head.starts_with("POST /api/v1/workers/mint "), "{head}");
         let msg = signing_string(
             "POST",
-            "/api/v1/workers/mint",
+            &server_identity(&server).unwrap(),
+            "/workers/mint",
             "farm",
             ts,
             parts["nonce"],
@@ -1458,7 +1563,7 @@ mod tests {
             .unwrap();
 
         // the files
-        for f in MINTED_FILES {
+        for f in minted_files() {
             let p = cfg.join(f);
             assert!(p.is_file(), "{f}");
             #[cfg(unix)]
@@ -1478,7 +1583,7 @@ mod tests {
         assert_eq!(creds.server.as_deref(), Some(server.as_str()));
         assert_eq!(
             fs::read_to_string(cfg.join("cook.token")).unwrap(),
-            "ct_cook"
+            "ct_mcp"
         );
         let w = read_worker(&cfg).unwrap();
         assert_eq!(
@@ -1547,38 +1652,123 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
+    fn retire_args(server: Option<String>, key: &Path, dir: &Path) -> RetireArgs {
+        RetireArgs {
+            pool: None,
+            key: Some(key.to_path_buf()),
+            worker: None,
+            name: None,
+            server,
+            dir: Some(dir.to_path_buf()),
+            yes: false,
+            json: true,
+        }
+    }
+
     #[tokio::test]
     async fn retire_signs_and_forgets_the_local_files() {
-        let (server, seen) = fake_server(200, mint_answer()).await;
+        // one server answers both the mint and the retire
+        let mut reply = mint_answer();
+        reply["retired"] = json!(true);
+        let (server, seen) = fake_server(200, reply).await;
         let d = tmp("retire");
         let keyf = d.join("pool.key");
         write_private(&keyf, &private_pem(&seed_key())).unwrap();
         let cfg = d.join("cfg");
         mint(mint_args(&server, &cfg, &keyf, false)).await.unwrap();
-        let (server2, seen2) = fake_server(
-            200,
-            json!({"retired": true, "worker": "3", "cook": "farm-3", "fire": "farm-3-fire"}),
-        )
-        .await;
-        // pool and worker come from worker.json
-        retire(RetireArgs {
-            pool: None,
-            key: Some(keyf.clone()),
-            worker: None,
-            name: None,
-            server: Some(server2),
-            dir: Some(cfg.clone()),
-            yes: false,
-            json: true,
-        })
-        .await
-        .unwrap();
-        let (head, body) = seen2.lock().unwrap()[0].clone();
+        // pool and worker come from worker.json; the files go only when the server is the same one
+        retire(retire_args(Some("http://127.0.0.1:1".into()), &keyf, &cfg))
+            .await
+            .unwrap_err();
+        assert!(cfg.join("worker.json").exists());
+        retire(retire_args(Some(server.clone()), &keyf, &cfg))
+            .await
+            .unwrap();
+        let (head, body) = seen.lock().unwrap()[1].clone();
         assert!(head.starts_with("POST /api/v1/workers/retire "), "{head}");
         assert!(head.contains("pool=farm,"), "{head}");
         assert_eq!(body, r#"{"worker":"3"}"#);
-        assert!(!cfg.join("worker.json").exists());
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        for f in minted_files() {
+            assert!(!cfg.join(f).exists(), "{f} is gone");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn retire_keeps_the_files_of_another_worker() {
+        let (server, _) = fake_server(200, mint_answer()).await;
+        let d = tmp("retire-other");
+        let keyf = d.join("pool.key");
+        write_private(&keyf, &private_pem(&seed_key())).unwrap();
+        let cfg = d.join("cfg");
+        mint(mint_args(&server, &cfg, &keyf, false)).await.unwrap();
+        // retiring worker 9 (the answer says worker 3, but the request was for another one) or the
+        // same id of another pool leaves this directory alone
+        let mut a = retire_args(Some(server.clone()), &keyf, &cfg);
+        a.worker = Some("9".into());
+        let (server2, _) = fake_server(
+            200,
+            json!({"retired": true, "worker": "9", "cook": "farm-9", "fire": "farm-9-fire"}),
+        )
+        .await;
+        a.server = Some(server2);
+        retire(a).await.unwrap();
+        let mut b = retire_args(Some(server.clone()), &keyf, &cfg);
+        b.pool = Some("other".into());
+        retire(b).await.unwrap();
+        for f in minted_files() {
+            assert!(cfg.join(f).exists(), "{f} stays");
+        }
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn the_fire_token_stays_out_of_the_agent_directory() {
+        let (server, _) = fake_server(200, mint_answer()).await;
+        let d = tmp("split");
+        let keyf = d.join("pool.key");
+        write_private(&keyf, &private_pem(&seed_key())).unwrap();
+        let (cfg, agent) = (d.join("relay"), d.join("agent"));
+        let mut a = mint_args(&server, &cfg, &keyf, false);
+        a.rt.agent_dir = Some(agent.clone());
+        mint(a).await.unwrap();
+        for f in RELAY_FILES {
+            assert!(cfg.join(f).is_file(), "{f}");
+            assert!(!agent.join(f).exists(), "{f} is not in the agent directory");
+        }
+        for f in AGENT_FILES {
+            assert!(agent.join(f).is_file(), "{f}");
+            assert!(!cfg.join(f).exists(), "{f} is not in the relay directory");
+        }
+        // nothing the agent reads holds the fire token; the cook token is there, and opencode.json points at it
+        for f in AGENT_FILES {
+            assert!(
+                !fs::read_to_string(agent.join(f))
+                    .unwrap()
+                    .contains("ct_fire")
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(agent.join("cook.token")).unwrap(),
+            "ct_mcp"
+        );
+        let oc = fs::read_to_string(agent.join("opencode.json")).unwrap();
+        assert!(
+            oc.contains(&abs(&agent.join("cook.token")).display().to_string()),
+            "{oc}"
+        );
+        // worker.json remembers where, so opencode-config rewrites the right file
+        assert!(read_worker(&cfg).unwrap().agent_dir.is_some());
+        let before = fs::read_to_string(agent.join("opencode.json")).unwrap();
+        fs::remove_file(agent.join("opencode.json")).unwrap();
+        let mut ra = rt(&cfg);
+        ra.model = Some("qwen3-coder".into());
+        opencode_config(ra, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(agent.join("opencode.json")).unwrap(),
+            before
+        );
+        assert!(!cfg.join("opencode.json").exists());
         let _ = fs::remove_dir_all(d);
     }
 

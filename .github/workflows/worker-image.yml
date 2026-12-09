@@ -57,6 +57,11 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: buildah (the arm64 runner image may not ship it)
+        run: |
+          buildah --version || { sudo apt-get update -qq && sudo apt-get install -y buildah; }
+          buildah --version
+          podman --version || true
       - name: build (buildah, native)
         run: |
           buildah build --layers --platform linux/${{ matrix.arch }} \
@@ -133,10 +138,21 @@ jobs:
           buildah login -u "$ACTOR" --password-stdin ghcr.io <<< "$GH_TOKEN"
           sha=sha-${GITHUB_SHA::12}
           tags=("$sha")
+          # a release tag names its image; x.y and latest move forward only: never for a prerelease
+          # (v1.2.3-rc.1), x.y only for the highest patch of that x.y, latest only for the highest release
           if [ -n "$TAG" ]; then
             v=${TAG#v}
-            tags+=("$v" "${v%.*}" latest)
+            tags+=("$v")
+            if [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              all=$( { git ls-remote --tags --refs "https://github.com/$GITHUB_REPOSITORY.git" 'v*' | sed 's#.*refs/tags/v##'; echo "$v"; } \
+                | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -uV)
+              mm=${v%.*}
+              top_mm=$(grep -E "^${mm//./\\.}\.[0-9]+$" <<<"$all" | tail -n1)
+              [ "$v" != "$top_mm" ] || tags+=("$mm")
+              [ "$v" != "$(tail -n1 <<<"$all")" ] || tags+=(latest)
+            fi
           fi
+          echo "tags: ${tags[*]}"
           buildah manifest create worker
           buildah manifest add worker "docker://$IMAGE:$sha-amd64"
           buildah manifest add worker "docker://$IMAGE:$sha-arm64"

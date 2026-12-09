@@ -2,13 +2,13 @@
 //!
 //! OpenCode v2 runs one shared background service: `opencode service status` prints its URL and
 //! `opencode service get password` its password (HTTP basic, user `opencode`); its API lives under
-//! `/api` (`GET /api/info`, `GET /api/session`, `POST /api/session/{id}/prompt`). That is tried
-//! first. The 1.x discovery below stays as the fallback.
+//! `/api` (`GET /api/session`, `POST /api/session`, `POST /api/session/{id}/prompt`; shapes from
+//! `@opencode-ai/sdk` 1.19.6, `dist/v2/gen/types.gen.d.ts`: `V2SessionListData`, `V2SessionCreateData`,
+//! `V2SessionPromptData`). That is tried first. The 1.x discovery below stays as the fallback.
 //!
-//! v2 wakes are sent as synthetic session input (`POST /api/session/{id}/synthetic`, no
-//! description): the agent gets the text and starts a turn, but the chat shows no message from
-//! you. `show_wakes = true` on the target sends them as ordinary prompts instead; servers without
-//! the synthetic route get the ordinary prompt too.
+//! v2 wakes are sent as a queued prompt (`{"prompt": {"text": ...}, "delivery": "queue"}`): the
+//! server waits for the current turn. 1.19.6 has no hidden (synthetic) input route, so
+//! `show_wakes` changes nothing there.
 //!
 //! OpenCode 1.x's TUI and desktop app start their server on a random port, so a fixed `url` breaks
 //! on every restart. Without `url` (or with `url = "auto"`) the relay looks for the server:
@@ -17,7 +17,7 @@
 //!      they listen on;
 //!   3. `http://127.0.0.1:4096` (`opencode serve`'s default).
 //!
-//! Each candidate is probed (`GET /api/info`, then `GET /session/status`). With several live
+//! Each candidate is probed (`GET /api/session?limit=1` answering JSON, then `GET /session/status`). With several live
 //! servers, the one that has a session in the target's `directory` wins. Servers protected by a
 //! password (HTTP basic, user `opencode`) get it from the target (`password`, `password_env`), from
 //! `OPENCODE_SERVER_PASSWORD` / `OPENCODE_PASSWORD`, or, on Linux, from the environment of the
@@ -521,18 +521,16 @@ pub fn parse_session_page(v: &Value) -> (Vec<SessionInfo>, Option<String>) {
     (items, cursor)
 }
 
-/// The prompt bodies to try, in order: durable queued admission, plain text, parts.
-pub fn prompt_bodies(text: &str) -> [Value; 3] {
-    [
-        json!({"text": text, "delivery": "queue"}),
-        json!({"text": text}),
-        json!({"parts": [{"type": "text", "text": text}]}),
-    ]
+/// The body of `POST /api/session/{id}/prompt` (`V2SessionPromptData`): the text goes in
+/// `prompt.text`, and `delivery: "queue"` makes the server wait for the current turn.
+pub fn prompt_body(text: &str) -> Value {
+    json!({"prompt": {"text": text}, "delivery": "queue"})
 }
 
 async fn probe(http: &reqwest::Client, base: &str, auth: &Option<(String, String)>) -> Probe {
-    // v2: /api/info answers JSON (a 1.x server may answer HTML for unknown paths, so check the body)
-    match with_auth(http.get(format!("{base}/api/info")), auth)
+    // v2: GET /api/session answers JSON (1.19.6 has no /api/info: a 1.x server answers every
+    // unknown path with its HTML UI, so the body must be a JSON object)
+    match with_auth(http.get(format!("{base}/api/session?limit=1")), auth)
         .send()
         .await
     {
@@ -776,10 +774,10 @@ pub async fn resolve_with(t: &Target, program: &str) -> Result<Endpoint> {
     }
 }
 
-/// Send `text` to one session. v2: hidden synthetic input unless `visible`, else (or when the
-/// server has no synthetic route) a queued prompt (the server waits for the current turn), falling
-/// back to simpler bodies on 400. v1: `prompt_async`, skipped when the session is busy.
-pub async fn prompt_session(ep: &Endpoint, id: &str, text: &str, visible: bool) -> Result<i32> {
+/// Send `text` to one session. v2: a queued prompt (the server waits for the current turn); v1:
+/// `prompt_async`, skipped when the session is busy. `_visible` (`show_wakes`) has no effect:
+/// OpenCode 1.19.6 has no hidden input route.
+pub async fn prompt_session(ep: &Endpoint, id: &str, text: &str, _visible: bool) -> Result<i32> {
     let http = http();
     let gone = || {
         anyhow!(
@@ -788,46 +786,20 @@ pub async fn prompt_session(ep: &Endpoint, id: &str, text: &str, visible: bool) 
     };
     match ep.api {
         ApiVersion::V2 => {
-            if !visible {
-                let r = with_auth(
-                    http.post(format!("{}/api/session/{id}/synthetic", ep.base)),
-                    &ep.auth,
-                )
-                .json(&json!({"text": text, "delivery": "queue"}))
+            let url = format!("{}/api/session/{id}/prompt", ep.base);
+            let r = with_auth(http.post(&url), &ep.auth)
+                .json(&prompt_body(text))
                 .send()
                 .await?;
-                let st = r.status();
-                if st.is_success() {
-                    return Ok(0);
-                }
-                if st.as_u16() == 404 && session_exists(ep, id).await == Some(false) {
-                    return Err(gone());
-                }
-                eprintln!(
-                    "relay: this OpenCode has no hidden (synthetic) input (HTTP {st}); sending the wake as a prompt"
-                );
+            let st = r.status();
+            if st.is_success() {
+                return Ok(0);
             }
-            let url = format!("{}/api/session/{id}/prompt", ep.base);
-            let mut last = String::new();
-            for body in prompt_bodies(text) {
-                let r = with_auth(http.post(&url), &ep.auth)
-                    .json(&body)
-                    .send()
-                    .await?;
-                let st = r.status();
-                if st.is_success() {
-                    return Ok(0);
-                }
-                if st.as_u16() == 404 {
-                    return Err(gone());
-                }
-                let msg = r.text().await.unwrap_or_default();
-                if st.as_u16() != 400 {
-                    bail!("OpenCode answered HTTP {st} to the prompt: {msg}");
-                }
-                last = msg;
+            if st.as_u16() == 404 {
+                return Err(gone());
             }
-            bail!("OpenCode rejected every prompt format for session {id} (HTTP 400): {last}")
+            let msg = r.text().await.unwrap_or_default();
+            bail!("OpenCode answered HTTP {st} to the prompt: {msg}")
         }
         ApiVersion::V1 => {
             if let Ok(r) = with_auth(http.get(format!("{}/session/status", ep.base)), &ep.auth)
@@ -968,11 +940,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_bodies_fall_back_in_order() {
-        let b = prompt_bodies("hi");
-        assert_eq!(b[0], json!({"text": "hi", "delivery": "queue"}));
-        assert_eq!(b[1], json!({"text": "hi"}));
-        assert_eq!(b[2], json!({"parts": [{"type": "text", "text": "hi"}]}));
+    fn the_v2_prompt_body_is_the_sdks() {
+        // V2SessionPromptData: { prompt: { text }, delivery?: "steer" | "queue" }
+        assert_eq!(
+            prompt_body("hi"),
+            json!({"prompt": {"text": "hi"}, "delivery": "queue"})
+        );
     }
 
     // A tiny HTTP server standing in for OpenCode v2 (basic auth opencode:s3cret required).
@@ -984,7 +957,7 @@ mod tests {
     const BASIC: &str = "Basic b3BlbmNvZGU6czNjcmV0"; // opencode:s3cret
 
     #[cfg(unix)]
-    async fn fake_v2(reject_delivery: bool) -> (String, Seen) {
+    async fn fake_v2() -> (String, Seen) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -1044,8 +1017,6 @@ mod tests {
                     let b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let (code, out) = if auth != BASIC {
                         (401, json!({"error": "unauthorized"}))
-                    } else if path.starts_with("/api/info") {
-                        (200, json!({"version": "2.0.0", "ready": true}))
                     } else if path.starts_with("/api/session?") && method == "GET" {
                         (
                             200,
@@ -1057,18 +1028,14 @@ mod tests {
                         )
                     } else if path == "/api/session/ses_new" && method == "GET" {
                         (200, json!({"id": "ses_new"}))
-                    } else if path == "/api/session/ses_new/synthetic" && method == "POST" {
-                        // an older v2 build (reject_delivery) has no synthetic route
-                        if reject_delivery {
-                            (404, json!({"error": "not found"}))
-                        } else {
-                            (200, json!({"ok": true}))
-                        }
                     } else if path == "/api/session/ses_new/prompt" && method == "POST" {
-                        if reject_delivery && b.get("delivery").is_some() {
-                            (400, json!({"error": "unknown field delivery"}))
+                        // the real shape only (V2SessionPromptData); anything else is a 400
+                        if b == json!({"prompt": {"text": b["prompt"]["text"].clone()}, "delivery": "queue"})
+                            && b["prompt"]["text"].is_string()
+                        {
+                            (200, json!({"data": {"id": "inp_1"}}))
                         } else {
-                            (200, json!({"ok": true}))
+                            (400, json!({"_tag": "InvalidRequestError"}))
                         }
                     } else {
                         (404, json!({"error": "not found"}))
@@ -1116,7 +1083,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn v2_service_discovery_auth_listing_and_queued_prompt() {
-        let (base, seen) = fake_v2(false).await;
+        let (base, seen) = fake_v2().await;
         let dir = scratch("ok");
         let bin = fake_opencode_bin(&dir, &base);
         let t = Target::blank("c", "opencode");
@@ -1147,54 +1114,26 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
         // every request carried Basic opencode:s3cret
         assert!(seen.iter().all(|r| r.2 == BASIC), "{seen:?}");
-        assert!(seen.iter().any(|r| r.1.starts_with("/api/info")));
+        // detection never asks for /api/info (1.19.6 has none)
+        assert!(!seen.iter().any(|r| r.1.starts_with("/api/info")));
         let l = seen
             .iter()
-            .find(|r| r.1.starts_with("/api/session?"))
+            .find(|r| r.1.starts_with("/api/session?") && r.1.contains("directory="))
             .unwrap();
         assert!(l.1.contains("directory=%2Fwork%2Fpay"), "{}", l.1);
         assert!(l.1.contains("order=desc"), "{}", l.1);
-        // hidden by default: synthetic input; shown on request: a prompt
-        let p = seen
-            .iter()
-            .find(|r| r.0 == "POST" && r.1 == "/api/session/ses_new/synthetic")
-            .unwrap();
-        let body: Value = serde_json::from_str(&p.3).unwrap();
-        assert_eq!(body, json!({"text": "hello fire", "delivery": "queue"}));
-        let p = seen
-            .iter()
-            .find(|r| r.0 == "POST" && r.1 == "/api/session/ses_new/prompt")
-            .unwrap();
-        let body: Value = serde_json::from_str(&p.3).unwrap();
-        assert_eq!(body, json!({"text": "shown", "delivery": "queue"}));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn v2_prompt_retries_with_plainer_bodies_on_400() {
-        let (base, seen) = fake_v2(true).await;
-        let dir = scratch("retry");
-        let bin = fake_opencode_bin(&dir, &base);
-        let ep = resolve_with(&Target::blank("c", "opencode"), &bin)
-            .await
-            .unwrap();
-        // no synthetic route on this build: falls back to the prompt, then to plainer bodies
-        prompt_session(&ep, "ses_new", "again", false)
-            .await
-            .unwrap();
+        // both go to the prompt route, in the SDK's shape; there is no synthetic route
+        assert!(!seen.iter().any(|r| r.1.ends_with("/synthetic")));
         let bodies: Vec<Value> = seen
-            .lock()
-            .unwrap()
             .iter()
-            .filter(|r| r.0 == "POST" && r.1.ends_with("/prompt"))
+            .filter(|r| r.0 == "POST" && r.1 == "/api/session/ses_new/prompt")
             .map(|r| serde_json::from_str(&r.3).unwrap())
             .collect();
         assert_eq!(
             bodies,
             [
-                json!({"text": "again", "delivery": "queue"}),
-                json!({"text": "again"})
+                json!({"prompt": {"text": "hello fire"}, "delivery": "queue"}),
+                json!({"prompt": {"text": "shown"}, "delivery": "queue"})
             ]
         );
         let _ = std::fs::remove_dir_all(dir);

@@ -23,7 +23,7 @@ const makeStations = (count: number, kind: "session" | "cloud-run"): StationView
     session_url: kind === "cloud-run" ? `https://app.devin.ai/sessions/${i + 1}` : null,
     ended_at: kind === "cloud-run" && i % 2 === 1 ? new Date(NOW - i * 60_000).toISOString() : null,
     target_type: kind === "cloud-run" ? "devin" : null,
-    // sessions: bound to a lit fire, bound to a dark one, or not bound (the console warns "any fire")
+    // sessions: bound to a lit fire, bound to a dark one, or not bound (the console warns "unbound")
     fire: kind === "session" && i % 3 !== 2 ? (i % 3 === 0 ? "laptop-fire" : "build-3-fire") : null,
     fire_lit: kind === "session" && i % 3 === 0,
     created_at: new Date(NOW - i * 3_600_000).toISOString(),

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# corntchap worker image: OpenCode + corntchap-cli (built from this checkout) as an unprivileged user.
+# corntchap worker image: OpenCode + corntchap-cli (built from this checkout) as unprivileged users.
 # Build from the repository root:  buildah bud -f deploy/worker/Containerfile --ignorefile deploy/worker/Containerfile.dockerignore .
 # (docker/BuildKit picks up deploy/worker/Containerfile.dockerignore by itself).
 #
@@ -41,18 +41,20 @@ RUN npm install -g --no-fund --no-audit "opencode-ai@${OPENCODE_VERSION}" \
  && npm cache clean --force
 COPY --from=builder /corntchap-cli /usr/local/bin/corntchap-cli
 
-# uid 10001; /state (identity slots, tokens, OpenCode data) and /workspace are the volumes
-RUN groupadd --gid 10001 worker \
- && useradd --uid 10001 --gid 10001 --home-dir /state/home --no-create-home --shell /usr/sbin/nologin worker \
+# Three users (see register.sh): worker 10001 runs OpenCode and the agent, relay 10002 the corntchap relay (it
+# alone holds the fire token), mint 10003 runs `worker mint`. /state and /workspace are the volumes and belong
+# to root: the agent only owns what is below them that root hands it, so it can never swap a directory for a link.
+RUN groupadd --gid 10001 worker && useradd --uid 10001 --gid 10001 --home-dir /state/home --no-create-home --shell /usr/sbin/nologin worker \
+ && groupadd --gid 10002 relay && useradd --uid 10002 --gid 10002 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin relay \
+ && groupadd --gid 10003 mint && useradd --uid 10003 --gid 10003 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin mint \
  && mkdir -p /state /workspace /run/worker \
- && chown 10001:10001 /state /workspace
+ && chown root:root /state /workspace /run/worker && chmod 0755 /state /workspace /run/worker
 COPY deploy/worker/entrypoint.sh deploy/worker/register.sh /usr/local/lib/worker/
 RUN chmod 0755 /usr/local/lib/worker/entrypoint.sh /usr/local/lib/worker/register.sh
 
 ENV WORKER_RUNTIME=opencode \
-    WORKER_MODE=container \
-    HOME=/state/home
+    WORKER_MODE=container
 VOLUME ["/state", "/workspace"]
 WORKDIR /workspace
-# starts as root only to mint (the pool key is root-readable); register.sh drops to uid 10001 for everything else
+# starts as root only to mint (the pool key is root-readable) and supervise; OpenCode runs as uid 10001, the relay as 10002
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/lib/worker/entrypoint.sh"]

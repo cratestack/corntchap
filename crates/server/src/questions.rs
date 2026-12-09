@@ -1553,7 +1553,7 @@ pub async fn wake_from(
         Some(s) => stations::payload_of(&mut *c, s).await?,
         None => None,
     };
-    // where it goes: the station's fire, else its targets' fires, else every fire of the owner
+    // where it goes: the station's fire, else its targets' fires, else every non-dedicated fire of the owner
     let fires = if cloud {
         None
     } else {

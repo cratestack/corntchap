@@ -43,6 +43,10 @@ pub struct RelayConfig {
     pub server: Option<String>,
     #[serde(default)]
     pub target: Vec<Target>,
+    /// This is a worker's relay (its config directory holds `worker.json`): it serves its own cook
+    /// only, never a session of anybody else's.
+    #[serde(skip)]
+    pub worker: bool,
 }
 
 impl Target {
@@ -73,11 +77,17 @@ pub fn load_config() -> Result<RelayConfig> {
     let s = match std::fs::read_to_string(&p) {
         Ok(s) => s,
         // no config.toml is fine: stations need no [[target]]
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RelayConfig::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RelayConfig {
+                worker: crate::worker::local_worker().is_some(),
+                ..RelayConfig::default()
+            });
+        }
         Err(e) => return Err(anyhow!("reading {}: {e}", p.display())),
     };
-    let cfg: RelayConfig =
+    let mut cfg: RelayConfig =
         toml::from_str(&s).with_context(|| format!("parsing {}", p.display()))?;
+    cfg.worker = crate::worker::local_worker().is_some();
     for t in &cfg.target {
         if let Some(d) = t.timeout.as_deref() {
             parse_duration(d).map_err(|e| anyhow!("{}: target {}: {e}", p.display(), t.agent))?;
@@ -528,6 +538,58 @@ pub fn plan(w: &Wake, targets: &[Target]) -> Plan {
     }
 }
 
+/// The program that resumes a session of this runtime, when the fire runs it as a command.
+fn runtime_binary(runtime: &str) -> Option<&'static str> {
+    match runtime {
+        "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "copilot" => Some("copilot"),
+        "antigravity" => Some("agy"),
+        _ => None,
+    }
+}
+
+/// Is `name` an executable file in a directory of `PATH`?
+pub fn on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|d| {
+        d.join(name).is_file() || (cfg!(windows) && d.join(format!("{name}.exe")).is_file())
+    })
+}
+
+/// Why this fire should not try a wake at all: it names a session of a cook that has no `[[target]]`
+/// here and that this machine could not run anyway. A worker's relay (`worker`) serves its own
+/// cook only; any other relay needs the runtime's program on its `PATH`. (OpenCode needs neither:
+/// its server is found on its own.) The server already keeps such wakes away from a worker's fire;
+/// this is the second lock.
+pub fn skip_reason(
+    w: &Wake,
+    targets: &[Target],
+    worker: bool,
+    has_bin: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let s = w.station.as_ref()?;
+    if targets.iter().any(|t| t.agent == w.agent) {
+        return None;
+    }
+    if worker {
+        return Some(format!(
+            "{}: station {} is not this worker's (no [[target]] for its cook here): skipped",
+            w.agent, s.id
+        ));
+    }
+    let bin = runtime_binary(&s.runtime)?;
+    if has_bin(bin) {
+        return None;
+    }
+    Some(format!(
+        "{}: station {} has runtime {:?}, but there is no `{bin}` on this machine and no [[target]] for the cook: skipped",
+        w.agent, s.id, s.runtime
+    ))
+}
+
 #[derive(Default)]
 struct RunState {
     running: bool,
@@ -612,6 +674,10 @@ async fn on_wake(api: &Api, cfg: &RelayConfig, states: &States, wake: &Value) {
     let Some(w) = parse_wake(wake) else {
         return;
     };
+    if let Some(why) = skip_reason(&w, &cfg.target, cfg.worker, &on_path) {
+        eprintln!("relay: {why}");
+        return;
+    }
     if let Plan::Skip(why) = plan(&w, &cfg.target) {
         eprintln!("relay: {why}");
         return;
@@ -1502,6 +1568,35 @@ mod tests {
             assert!(first < p.find("then claim_next").expect(p), "{p}");
             assert!(!p.contains("Call claim_next"), "{p}");
         }
+    }
+
+    #[test]
+    fn a_station_of_a_cook_with_no_target_and_no_local_runtime_is_skipped() {
+        let w = wake(
+            json!({"agent": "laptop-cook", "project": "PAY", "station": st("claude-code", Some("/x"))}),
+        );
+        let mine = Target::blank("w-1", "opencode");
+        let (yes, no) = (|_: &str| true, |_: &str| false);
+        // a worker's relay serves its own cook only
+        assert!(skip_reason(&w, std::slice::from_ref(&mine), true, &yes).is_some());
+        // another relay needs the runtime's program, unless the cook has a target here
+        assert!(
+            skip_reason(&w, &[], false, &no)
+                .unwrap()
+                .contains("`claude`")
+        );
+        assert_eq!(skip_reason(&w, &[], false, &yes), None);
+        let own = Target::blank("laptop-cook", "exec");
+        assert_eq!(skip_reason(&w, &[own], false, &no), None);
+        // OpenCode and wakes without a station are never skipped here
+        let oc = wake(json!({"agent": "c", "project": "PAY", "station": st("opencode", None)}));
+        assert_eq!(skip_reason(&oc, &[], false, &no), None);
+        let bare = wake(json!({"agent": "c", "project": "PAY", "station": null}));
+        assert_eq!(skip_reason(&bare, &[], true, &no), None);
+        // the worker's own cook is served
+        let own_wake =
+            wake(json!({"agent": "w-1", "project": "PAY", "station": st("opencode", None)}));
+        assert_eq!(skip_reason(&own_wake, &[mine], true, &no), None);
     }
 
     #[test]

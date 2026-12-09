@@ -95,7 +95,7 @@ export function FireDetailsPage() {
               </div>
             </Group>
 
-            <Group title="Stations on this fire" hint="Sessions bound to it: a wake for one reaches this fire and no other. A station not bound to any fire is woken through every fire of its owner.">
+            <Group title="Stations on this fire" hint="Sessions bound to it: a wake for one reaches this fire and no other. An unbound station is woken through the fires of its cook's bound relay targets, else every non-dedicated fire of its owner.">
               <div className="p-3">
                 <StationList
                   source={stations}

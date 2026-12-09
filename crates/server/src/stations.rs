@@ -98,9 +98,13 @@ pub struct NewStation {
     /// the station had (a new station is not confined).
     pub confined: Option<bool>,
     /// The fire (relay, by name) that serves this session: its wakes reach only that fire. `None`
-    /// keeps what the station had (a new station is unbound: any fire of the owner serves it).
+    /// keeps what the station had (a new station is unbound: every non-dedicated fire of the owner
+    /// serves it); [`UNBIND_FIRE`] unbinds a station that was bound (`station add --no-fire`).
     pub fire: Option<String>,
 }
+
+/// The `fire` of a [`NewStation`] that unbinds the station: it is no handle, so it names no fire.
+pub const UNBIND_FIRE: &str = "-";
 
 /// Register (or move) a session as a station of a cook in a pot. The same session registered
 /// again keeps its station id (and its main flag) and takes the new directory and label; moved to
@@ -135,8 +139,22 @@ pub async fn register(db: &PgPool, p: &Principal, n: NewStation) -> Result<Value
             .pop(),
         None => None,
     };
-    let fire = match n.fire.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-        Some(f) => Some(fire_of(&mut tx, cook.owner_id, f).await?),
+    let unbind = n.fire.as_deref().map(str::trim) == Some(UNBIND_FIRE);
+    let fire = match n
+        .fire
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && *f != UNBIND_FIRE)
+    {
+        Some(f) => {
+            let id = fire_of(&mut tx, cook.owner_id, f).await?;
+            // a worker's own sessions are served by its own fire only: its cook token may not
+            // point them at the owner's other fires
+            if p.is_agent() {
+                worker_fire_guard(&mut tx, cook.id, id).await?;
+            }
+            Some(id)
+        }
         None => None,
     };
     let id: Uuid = sqlx::query_scalar(
@@ -147,7 +165,7 @@ pub async fn register(db: &PgPool, p: &Principal, n: NewStation) -> Result<Value
                label = coalesce(excluded.label, stations.label),
                repo = case when excluded.project_id = stations.project_id then coalesce(excluded.repo, stations.repo) else excluded.repo end,
                confined = coalesce($10, stations.confined),
-               fire_id = coalesce(excluded.fire_id, stations.fire_id),
+               fire_id = case when $12::boolean then null else coalesce(excluded.fire_id, stations.fire_id) end,
                main = stations.main and stations.project_id = excluded.project_id
          returning id",
     )
@@ -162,6 +180,7 @@ pub async fn register(db: &PgPool, p: &Principal, n: NewStation) -> Result<Value
     .bind(repo)
     .bind(n.confined)
     .bind(fire)
+    .bind(unbind)
     .fetch_one(&mut *tx)
     .await?;
     let mut out = one(&mut tx, id).await?;
@@ -913,7 +932,7 @@ pub async fn pick_for_wake(
                   select 1 from tasks t where t.project_id = $2 and {ready}
                     and (cardinality(t.repos) = 0 or st.repo = any(t.repos))
                     and {scope} and {takeable}))
-           -- a station whose fire is lit first, then the unbound ones (any fire serves them), then
+           -- a station whose fire is lit first, then the unbound ones (the fires of the cook's bound targets, else every non-dedicated fire of the owner, serve them), then
            -- those whose fire is dark: a wake for them waits for that fire
            order by case when st.fire_id is null then 1
                          when f.disabled_at is null and f.last_seen_at > now() - interval '5 minutes' then 0
@@ -972,7 +991,7 @@ pub async fn payload_of(c: &mut PgConnection, id: Uuid) -> Result<Option<Value>>
 /// The pure part of [`wake_fires`]: where a wake goes, given the fire of the station it names (if
 /// any) and the fire of each relay target of the cook. The station's own fire wins; else the fires
 /// of all the targets, when every one of them has one (deduplicated, sorted); else `None`, which
-/// means every fire of the owner (the legacy broadcast).
+/// means every non-dedicated fire of the owner (the broadcast; a worker's own fire is dedicated and gets none).
 pub fn route(station_fire: Option<Uuid>, target_fires: &[Option<Uuid>]) -> Option<Vec<Uuid>> {
     if let Some(f) = station_fire {
         return Some(vec![f]);
@@ -986,7 +1005,7 @@ pub fn route(station_fire: Option<Uuid>, target_fires: &[Option<Uuid>]) -> Optio
     Some(out)
 }
 
-/// Which fires a wake for this cook goes to (`None`: every fire of its owner). `station_fire` is
+/// Which fires a wake for this cook goes to (`None`: every non-dedicated fire of its owner). `station_fire` is
 /// the `fire` of the station payload the wake carries. See [`route`].
 pub async fn wake_fires(
     c: &mut PgConnection,
@@ -1032,7 +1051,7 @@ pub async fn fire_of(c: &mut PgConnection, owner: Option<Uuid>, name: &str) -> R
 }
 
 /// Bind a station to a fire (its wakes then reach only that fire), or with `None` unbind it again
-/// (any fire of the owner serves it). Same people as [`set_main`].
+/// (the fires of the cook's bound relay targets, else every non-dedicated fire of the owner, serve it). Same people as [`set_main`].
 pub async fn set_fire(
     db: &PgPool,
     p: &Principal,
@@ -1060,7 +1079,17 @@ pub async fn set_fire(
         ));
     }
     let fire_id = match fire.map(str::trim).filter(|f| !f.is_empty()) {
-        Some(f) => Some(fire_of(&mut tx, owner, f).await?),
+        Some(f) => {
+            let fire = fire_of(&mut tx, owner, f).await?;
+            if p.is_agent() {
+                let cook: Uuid = sqlx::query_scalar("select agent_id from stations where id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                worker_fire_guard(&mut tx, cook, fire).await?;
+            }
+            Some(fire)
+        }
         None => None,
     };
     sqlx::query("update stations set fire_id = $2 where id = $1")
@@ -1073,19 +1102,64 @@ pub async fn set_fire(
     Ok(out)
 }
 
-/// A fire's first successful run of a station binds it: an unbound session of the fire's owner
-/// that ran to exit 0 under that fire belongs to it from then on. Returns whether it bound one.
+/// Is this fire a worker's own (minted with its cook by `worker mint`)? A dedicated fire serves
+/// only what is routed to it by name: it gets no broadcast wake (one without `fires`), no replay of
+/// one, and may not adopt or report runs for cooks that have no relay target bound to it. A worker's
+/// token sits where its agent can read it, so it must not carry the owner's other sessions.
+pub async fn is_dedicated(c: impl sqlx::PgExecutor<'_>, fire: Uuid) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("select exists (select 1 from workers where fire_id = $1)")
+            .bind(fire)
+            .fetch_one(c)
+            .await?,
+    )
+}
+
+/// A worker's cook may only point its sessions at the worker's own fire.
+async fn worker_fire_guard(c: &mut PgConnection, cook: Uuid, fire: Uuid) -> Result<()> {
+    let own: Option<Option<Uuid>> =
+        sqlx::query_scalar("select fire_id from workers where cook_id = $1")
+            .bind(cook)
+            .fetch_optional(c)
+            .await?;
+    match own {
+        Some(Some(f)) if f != fire => Err(Error::Forbidden(
+            "a worker's sessions are served by the worker's own fire".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A fire's first successful run of a station binds it: an unbound session of the fire's owner that
+/// ran to exit 0 under that fire belongs to it from then on. Not just any session of the owner,
+/// though: the cook must have a relay target bound to this fire, or a recent wake that named the
+/// session must have been routed to this fire (listing it, or, for a fire that is not dedicated,
+/// broadcast). The update is one statement on an unbound row, so when two fires report the same
+/// session the first legitimate one wins and the other changes nothing. Returns whether it bound one.
 pub async fn adopt(db: &PgPool, fire: &Principal, station: &str, agent: Uuid) -> Result<bool> {
+    let dedicated = is_dedicated(db, fire.id).await?;
     let n = sqlx::query(
         "update stations st set fire_id = $2
          from principals a
          where st.ref = $1 and st.kind = 'session' and st.fire_id is null
-           and st.agent_id = $4 and a.id = st.agent_id and a.owner_id = $3",
+           and st.agent_id = $4 and a.id = st.agent_id and a.owner_id = $3
+           and (exists (select 1 from wake_targets t
+                         where t.agent_id = st.agent_id and t.type = 'relay' and t.fire_id = $2)
+                or exists (select 1 from events e
+                            where e.kind = 'wake' and e.actor_id = $6
+                              and e.payload->>'agent_id' = st.agent_id::text
+                              and e.payload->'station'->>'id' = st.ref
+                              and e.at > now() - interval '1 day'
+                              and case when jsonb_typeof(e.payload->'fires') = 'array'
+                                       then e.payload->'fires' @> jsonb_build_array($2::text)
+                                       else not $5 end))",
     )
     .bind(station.trim())
     .bind(fire.id)
     .bind(fire.owner_id)
     .bind(agent)
+    .bind(dedicated)
+    .bind(crate::state::RESTAURANT)
     .execute(db)
     .await?
     .rows_affected();
@@ -1107,7 +1181,7 @@ mod tests {
         // no station: the fires of the targets, when every target has one (once each, sorted)
         assert_eq!(route(None, &[Some(b), Some(a), Some(b)]), Some(vec![a, b]));
         assert_eq!(route(None, &[Some(a)]), Some(vec![a]));
-        // one unbound target, or none at all: every fire of the owner
+        // one unbound target, or none at all: every non-dedicated fire of the owner
         assert_eq!(route(None, &[Some(a), None]), None);
         assert_eq!(route(None, &[None]), None);
         assert_eq!(route(None, &[]), None);

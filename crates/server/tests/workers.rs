@@ -12,18 +12,21 @@ use serde_json::{Value, json};
 const VECTOR_SEED_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const VECTOR_PUBLIC_HEX: &str = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8";
 const VECTOR_METHOD: &str = "POST";
-const VECTOR_PATH: &str = "/api/v1/workers/mint";
+/// The server identity (host of the server URL) and the path relative to the API root.
+const VECTOR_HOST: &str = "corn.example.com";
+const VECTOR_PATH: &str = "/workers/mint";
 const VECTOR_POOL: &str = "farm";
 const VECTOR_TS: i64 = 1_700_000_000;
 const VECTOR_NONCE: &str = "n0nce-abc123";
 const VECTOR_BODY: &str = r#"{"worker":"3"}"#;
 /// sha256 of VECTOR_BODY.
 const VECTOR_BODY_SHA256: &str = "c42e574057cff1aad8ee6273ac719a6c5c70cf6e338516300eeeaf34da7819b0";
-const VECTOR_SIG_HEX: &str = "d5fca5133cd0ffb8b196abed05a7f5f51456c2a7cf2b365da5261ad2945caee47b01c53e987c414c5e5a03a009f79388d0a232ae10e8ba5b9f01bf20ca9c4e01";
+const VECTOR_SIG_HEX: &str = "ecdcf6e65b13b7aab6b5e3230ebc91ac8e9aa2c7fd99b1b858724957823661aa92d85e264b28855200f2b7228508800bba4731bbfd065ad15f1366872a88fb04";
 
 fn vector_message() -> String {
     signing_string(
         VECTOR_METHOD,
+        VECTOR_HOST,
         VECTOR_PATH,
         VECTOR_POOL,
         VECTOR_TS,
@@ -44,7 +47,7 @@ fn the_test_vector_signs_the_same_everywhere() {
     assert_eq!(
         message,
         format!(
-            "corntchap-worker-v1\nPOST\n/api/v1/workers/mint\nfarm\n1700000000\nn0nce-abc123\n{VECTOR_BODY_SHA256}"
+            "corntchap-worker-v1\nPOST\ncorn.example.com\n/workers/mint\nfarm\n1700000000\nn0nce-abc123\n{VECTOR_BODY_SHA256}"
         )
     );
     let sig = key.sign(message.as_bytes()).to_bytes();
@@ -115,8 +118,22 @@ impl W {
         let nonce = how
             .nonce
             .unwrap_or_else(|| format!("n-{}", uuid::Uuid::new_v4().simple()));
-        let signed_path = how.signed_path.unwrap_or(path);
-        let message = signing_string("POST", signed_path, pool, ts, &nonce, body.as_bytes());
+        // what the worker signs: the host of the server URL it was given, the path from the API root
+        let host = how.signed_host.map(String::from).unwrap_or_else(|| {
+            corntchap::workers::server_identity(&self.app.base).expect("a base URL has a host")
+        });
+        let signed_path = how
+            .signed_path
+            .unwrap_or_else(|| corntchap::workers::api_path(path));
+        let message = signing_string(
+            "POST",
+            &host,
+            signed_path,
+            pool,
+            ts,
+            &nonce,
+            body.as_bytes(),
+        );
         let signer = how.signer.unwrap_or_else(key);
         let sig = URL_SAFE_NO_PAD.encode(signer.sign(message.as_bytes()).to_bytes());
         let header = format!("CT-Ed25519 pool={pool},ts={ts},nonce={nonce},sig={sig}");
@@ -151,6 +168,7 @@ struct Sign {
     ts_shift: i64,
     nonce: Option<String>,
     signed_path: Option<&'static str>,
+    signed_host: Option<&'static str>,
     signer: Option<SigningKey>,
     sent_body: Option<&'static str>,
 }
@@ -331,8 +349,39 @@ async fn minting_is_idempotent_and_rotates_the_tokens() {
     assert_eq!(targets[0]["fire"], "farm-w1-fire");
     assert_eq!(targets[0]["projects"], json!(["PAY"]));
     // a cook of the pool may take work in its pot (and only its pot)
+    // The unscoped cook token (the relay's, for REST such as `station add`) sees what its team sees:
+    // OPS is in the same team as PAY, so 200 is right here. The agent gets another token instead.
     app_can_see(&w, &cook1, "PAY", 200).await;
-    app_can_see(&w, &cook1, "OPS", 404).await;
+    app_can_see(&w, &cook1, "OPS", 200).await;
+    // `mcp_token` (the agent's, written to cook.token) is bound to the pool's pot: it works on that
+    // pot's MCP URL only, not on another pot's, on plain /mcp, or on REST.
+    let mcp1 = m1["mcp_token"].as_str().unwrap().to_string();
+    assert_ne!(mcp1, cook1);
+    let call = |path: &'static str, token: String| {
+        let (app, base) = (&w.app, w.app.base.clone());
+        async move {
+            app.http
+                .post(format!("{base}{path}"))
+                .bearer_auth(token)
+                .header("accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "whoami", "arguments": {}}}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(call("/mcp/PAY", mcp1.clone()).await, 200, "its own pot");
+    assert_eq!(
+        call("/mcp/OPS", mcp1.clone()).await,
+        401,
+        "another pot of the team"
+    );
+    assert_eq!(call("/mcp", mcp1.clone()).await, 401, "no pot");
+    assert_eq!(w.app.get(&mcp1, "/me").await.0, 401, "REST");
     // the event
     let (actor, kind): (String, String) = sqlx::query_as(
         "select a.name, e.kind from events e join principals a on a.id = e.actor_id where e.kind = 'worker.minted'",
@@ -360,6 +409,15 @@ async fn minting_is_idempotent_and_rotates_the_tokens() {
         w.app.get(&fire1, "/relay/me").await.0,
         401,
         "the old fire token is revoked"
+    );
+    assert_eq!(
+        call("/mcp/PAY", mcp1.clone()).await,
+        401,
+        "the old MCP token is revoked"
+    );
+    assert_eq!(
+        call("/mcp/PAY", m2["mcp_token"].as_str().unwrap().to_string()).await,
+        200
     );
     assert_eq!(
         w.app.get(m2["cook_token"].as_str().unwrap(), "/me").await.0,
@@ -460,7 +518,14 @@ async fn bad_signatures_are_all_401() {
         (
             "a signature for another path",
             Sign {
-                signed_path: Some("/api/v1/workers/retire"),
+                signed_path: Some("/workers/retire"),
+                ..Default::default()
+            },
+        ),
+        (
+            "a signature for another server",
+            Sign {
+                signed_host: Some("evil.example.com"),
                 ..Default::default()
             },
         ),
@@ -781,4 +846,108 @@ async fn retiring_removes_the_cook_and_the_fire() {
     assert_eq!(st, 200);
     let (_, ws) = w.app.get(&w.root, "/workers").await;
     assert_eq!(ws.as_array().unwrap().len(), 0, "{ws}");
+}
+
+#[tokio::test]
+async fn a_pool_whose_owner_left_the_team_or_was_disabled_mints_nothing() {
+    let w = world().await;
+    w.app.add_user("alice").await;
+    let alice = admin::operator_token(&w.app.state.db, "alice", None)
+        .await
+        .unwrap();
+    let (st, v) = w
+        .app
+        .post(
+            &w.root,
+            "/teams/acme/members",
+            json!({"principal": "alice"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = w
+        .app
+        .post(
+            &alice,
+            "/worker-pools",
+            json!({"name": "afarm", "team": "acme", "pot": "PAY",
+                   "public_key": URL_SAFE_NO_PAD.encode(key().verifying_key().to_bytes())}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(w.mint("afarm", "a").await.0, 200);
+    // alice leaves the team: the pool's key mints nothing more (403, not the 401 of a bad signature)
+    let (st, v) = w
+        .app
+        .rest(
+            &w.root,
+            reqwest::Method::DELETE,
+            "/teams/acme/members/alice",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = w.mint("afarm", "a").await;
+    assert_eq!(st, 403, "{v}");
+    let (st, _) = w.mint("afarm", "b").await;
+    assert_eq!(st, 403);
+    // back in the team it works again; disabled it does not
+    w.app
+        .post(
+            &w.root,
+            "/teams/acme/members",
+            json!({"principal": "alice"}),
+        )
+        .await;
+    assert_eq!(w.mint("afarm", "a").await.0, 200);
+    sqlx::query("update principals set disabled_at = now() where name = 'alice'")
+        .execute(&w.app.state.db)
+        .await
+        .unwrap();
+    let (st, v) = w.mint("afarm", "a").await;
+    assert_eq!(st, 403, "{v}");
+    // an admin can still clean the pool up, workers and all
+    let (st, v) = w
+        .app
+        .rest(
+            &w.root,
+            reqwest::Method::DELETE,
+            "/worker-pools/afarm?force=true",
+            None,
+        )
+        .await;
+    assert_eq!((st, &v["retired"]), (200, &json!(1)), "{v}");
+    let n: i64 = sqlx::query_scalar("select count(*) from principals where name like 'afarm-a%'")
+        .fetch_one(&w.app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn a_mint_leaves_the_relay_targets_the_owner_added() {
+    let w = world().await;
+    assert_eq!(w.pool("farm", 3).await.0, 200);
+    let (st, m) = w.mint("farm", "w1").await;
+    assert_eq!(st, 200, "{m}");
+    // the owner gives the cook another relay target by hand
+    let (st, v) = w
+        .app
+        .post(
+            &w.root,
+            "/agents/farm-w1/wake-targets",
+            json!({"type": "relay", "projects": ["OPS"]}),
+        )
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let (st, m) = w.mint("farm", "w1").await;
+    assert_eq!(st, 200, "{m}");
+    let (_, targets) = w.app.get(&w.root, "/agents/farm-w1/wake-targets").await;
+    let t = targets.as_array().unwrap();
+    assert_eq!(t.len(), 2, "{targets}");
+    assert!(
+        t.iter()
+            .any(|x| x["fire"].is_null() && x["projects"] == json!(["OPS"])),
+        "the hand-made target is untouched: {targets}"
+    );
+    assert!(t.iter().any(|x| x["fire"] == "farm-w1-fire"), "{targets}");
 }

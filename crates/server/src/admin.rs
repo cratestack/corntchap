@@ -1248,11 +1248,13 @@ pub async fn list_principals_q(
            and ($11::bool is null or $11 = coalesce(a.disabled_at is null and a.last_seen_at > now() - interval '5 minutes', false))
            and ($12::uuid is null or not exists (select 1 from team_members m
                                                  where m.principal_id = a.id and m.team_id = $12))
-           -- woken by a fire: its owner's cooks with a relay target that serves it (unbound: any fire),
+           -- woken by a fire: its owner's cooks with a relay target that serves it (unbound: every non-dedicated fire of the owner),
            -- or a station bound to it
            and ($13::uuid is null or (a.owner_id = $13
                 and (exists (select 1 from wake_targets w where w.agent_id = a.id and w.type = 'relay'
-                              and (w.fire_id is null or w.fire_id = $14))
+                              and (w.fire_id = $14
+                                   or (w.fire_id is null
+                                       and not exists (select 1 from workers wk where wk.fire_id = $14))))
                      or exists (select 1 from stations st where st.agent_id = a.id and st.fire_id = $14))))
          order by a.name limit $6",
         crate::cloud::fire_and_forget_sql("a.id"),

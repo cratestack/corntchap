@@ -129,7 +129,7 @@ jobs:
       tag: ${{ inputs.tag || github.ref_name }}
 
   github-release:
-    needs: cli
+    needs: [cli, worker-image]
     runs-on: ubuntu-latest
     permissions:
       contents: write

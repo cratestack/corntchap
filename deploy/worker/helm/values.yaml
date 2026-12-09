@@ -7,16 +7,18 @@
 # Secrets to create first (names are the defaults below):
 #   kubectl -n corntchap create secret generic corntchap-worker-pool-key --from-file=pool.key=./pool.key
 #   kubectl -n corntchap create secret generic corntchap-worker-llm --from-file=llm.key=./llm.key
-#   kubectl -n corntchap create secret generic corntchap-worker-git --from-file=git-credentials=./git-credentials   # optional
+#   kubectl -n corntchap create secret generic corntchap-worker-git --from-file=git-credentials=./git-credentials   # optional:
+#       create it, then set persistence.git.enabled=true (it is off by default, so a missing secret blocks nothing)
 #
 # A StatefulSet: the worker id is the pod ordinal (WORKER_ID_FROM=hostname-ordinal). The `mint` init container
-# alone mounts the pool key and runs as root to write the tokens; the worker container runs as uid 10001
-# without it (WORKER_MODE=run). Scaling down leaves dark cooks: `corntchap-cli worker retire`.
+# alone mounts the pool key and runs as root: it mints as uid 10003 (the key goes to it on standard input) and
+# hands the files to their owners. Then two containers share the pod's loopback: `opencode` (uid 10001, the agent:
+# it reads cook.token only) and `relay` (uid 10002: it alone holds the fire token, which acts for the pool owner).
+# No fsGroup: it would give group 10001 (the agent) access to everything on the volumes, the relay's files included.
+# The llm and git secrets are mounted 0444 for that reason (the agent reads them; they are not the pool key).
+# Scaling down leaves dark cooks: `corntchap-cli worker retire`.
 defaultPodOptions:
   automountServiceAccountToken: false
-  securityContext:
-    fsGroup: 10001
-    fsGroupChangePolicy: OnRootMismatch
 
 controllers:
   worker:
@@ -57,12 +59,31 @@ controllers:
           allowPrivilegeEscalation: false
           capabilities:
             drop: [ALL]
-            add: [CHOWN, FOWNER, DAC_OVERRIDE]
+            add: [SETUID, SETGID, CHOWN, FOWNER, DAC_OVERRIDE]
     containers:
-      worker:
+      relay:
         image: *image
         env:
-          WORKER_MODE: run
+          WORKER_MODE: relay
+          CORNTCHAP_SERVER: https://corntchap.example.com
+          CORNTCHAP_POOL: build
+          WORKER_ID_FROM: hostname-ordinal
+          WORKER_RUNTIME: opencode
+          WORKER_REPO: ""            # the same as the opencode container: the relay names the checkout folder
+        securityContext:
+          runAsUser: 10002
+          runAsGroup: 10002
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {memory: 256Mi}
+      opencode:
+        image: *image
+        env:
+          WORKER_MODE: opencode
           CORNTCHAP_SERVER: https://corntchap.example.com
           CORNTCHAP_POOL: build
           WORKER_ID_FROM: hostname-ordinal
@@ -98,21 +119,22 @@ persistence:
   llm:
     type: secret
     name: corntchap-worker-llm
-    defaultMode: 0440
+    defaultMode: 0444
     advancedMounts:
       worker:
         mint:
           - path: /run/secrets/llm
             readOnly: true
-        worker:
+        opencode:
           - path: /run/secrets/llm
             readOnly: true
-  git:
+  git:        # optional: off until the secret exists (enabled: true)
+    enabled: false
     type: secret
     name: corntchap-worker-git
-    defaultMode: 0440
+    defaultMode: 0444
     advancedMounts:
       worker:
-        worker:
+        opencode:
           - path: /run/secrets/git
             readOnly: true

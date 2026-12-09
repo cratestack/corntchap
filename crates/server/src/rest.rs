@@ -665,7 +665,7 @@ async fn stations_main(
 }
 
 /// `{fire: "name"}` binds the station to that fire (a relay of the cook's owner); `{fire: null}` or
-/// no body unbinds it (any fire of the owner serves it).
+/// no body unbinds it (the fires of the cook's bound relay targets, else every non-dedicated fire of its owner, serve it).
 async fn stations_fire(
     State(st): State<AppState>,
     Authn(p): Auth,

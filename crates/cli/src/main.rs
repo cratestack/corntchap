@@ -654,7 +654,7 @@ enum WakeCmd {
         projects: Vec<String>,
         #[arg(long = "label")]
         labels: Vec<String>,
-        /// relay: bind the target to this fire (one of yours): wakes then reach only that fire; without it, every fire of yours.
+        /// relay: bind the target to this fire (one of yours): wakes then reach only that fire; without it, the fires of the cook's bound relay targets, else every non-dedicated fire of yours.
         #[arg(long)]
         fire: Option<String>,
         /// claude-routine: the routine's API trigger URL (…/routines/trig_…/fire); webhook: URL to POST; coder: the deployment URL; devin: the API URL (default https://api.devin.ai, super-admins only)

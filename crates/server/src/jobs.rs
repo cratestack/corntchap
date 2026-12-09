@@ -1047,17 +1047,22 @@ impl Dispatcher {
                             None
                         }
                     };
-                // the fires it goes to: the station's, else its targets' (every fire when any is unbound)
-                let fires = crate::stations::wake_fires(
+                // the fires it goes to: the station's, else its targets' (every non-dedicated fire of
+                // the owner when any is unbound). A routing failure fails closed: no wake is better
+                // than a broadcast that a bound session was never meant to get (the next pass retries).
+                let fires = match crate::stations::wake_fires(
                     &mut conn,
                     c.agent_id,
                     crate::stations::payload_fire(station.as_ref()),
                 )
                 .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!("wake routing failed, broadcasting: {e}");
-                    None
-                });
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!("wake routing failed, no wake sent: {e}");
+                        return false;
+                    }
+                };
                 let _ = emit(
                     &mut conn,
                     Some(project),

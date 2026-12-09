@@ -88,14 +88,14 @@ pub enum StationCmd {
         /// Bind the station to this fire (default: the fire this machine runs, from its relay credential).
         #[arg(long, conflicts_with = "no_fire")]
         fire: Option<String>,
-        /// Leave the station unbound: any fire of the cook's owner wakes it.
+        /// Leave the station unbound (and unbind it when a re-run finds it bound): the fires of the cook's bound relay targets wake it, else every non-dedicated fire of the cook's owner.
         #[arg(long)]
         no_fire: bool,
         #[arg(long)]
         json: bool,
     },
     /// Bind a station to a fire (default: the fire this machine runs): its wakes then reach only that
-    /// fire. `--off` unbinds it again (any fire of the owner serves it).
+    /// fire. `--off` unbinds it again (the fires of the cook's bound relay targets serve it, else every non-dedicated fire of the owner).
     Bind {
         /// The station (st_...), as `station ls` shows it.
         id: String,
@@ -934,6 +934,9 @@ async fn scan_found(
     Ok(())
 }
 
+/// The `fire` the server reads as "unbind this station" (`NewStation::UNBIND_FIRE`).
+const UNBIND_FIRE: &str = "-";
+
 /// What `station add` was asked.
 pub struct AddArgs {
     runtime: String,
@@ -1097,8 +1100,9 @@ async fn add(api: &Api, a: AddArgs) -> Result<()> {
             .to_string()
     });
     let repo = repo_alias_of(api, &dir, &pot).await;
+    // --no-fire sends the marker that unbinds an already-bound station (None would keep its fire)
     let (fire, explicit) = match (a.no_fire, a.fire) {
-        (true, _) => (None, false),
+        (true, _) => (Some(UNBIND_FIRE.to_string()), true),
         (false, Some(f)) => (Some(f), true),
         (false, None) => (local_fire(&api.server).await, false),
     };
@@ -1138,7 +1142,7 @@ async fn add(api: &Api, a: AddArgs) -> Result<()> {
             r["id"].as_str().unwrap_or("?"),
             match r["fire"].as_str() {
                 Some(f) => format!("bound to fire {f}"),
-                None => "unbound: any fire of its owner wakes it".to_string(),
+                None => "unbound: the fires of its cook's bound relay targets, else every non-dedicated fire of its owner, wake it".to_string(),
             },
             if reused { "; reused its session" } else { "" }
         ));
@@ -1167,7 +1171,7 @@ async fn bind(api: &Api, id: &str, fire: Option<String>, off: bool, json: bool) 
         match r["fire"].as_str() {
             Some(f) => ok_line(format!("station {id} is bound to fire {f}")),
             None => ok_line(format!(
-                "station {id} is unbound: any fire of its owner wakes it"
+                "station {id} is unbound: the fires of its cook's bound relay targets, else every non-dedicated fire of its owner, wake it"
             )),
         }
     }
@@ -1248,7 +1252,7 @@ pub fn fire_note(st: &Value, this_fire: Option<&str>) -> (bool, String) {
         ),
         None => (
             true,
-            "unbound: any fire of its owner wakes it (`station bind` pins it to one)".to_string(),
+            "unbound: the fires of its cook's bound relay targets, else every non-dedicated fire of its owner, wake it (`station bind` pins it to one)".to_string(),
         ),
     }
 }
@@ -1993,6 +1997,37 @@ mod tests {
         assert_eq!(st[0]["session"], "ses_2");
         assert_eq!(st[0]["id"], "st_2");
         drop(st);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn no_fire_sends_the_marker_that_unbinds_a_bound_station() {
+        let (server, seen) =
+            crate::testutil::serve(move |r| match (r.method.as_str(), r.path.as_str()) {
+                ("GET", "/api/v1/me") => (200, json!({"kind": "agent", "name": "farm-3"})),
+                ("GET", "/api/v1/projects") => (200, json!([])),
+                ("POST", "/api/v1/stations") => (200, json!({"id": "st_1", "fire": null})),
+                _ => (404, json!({"message": "nope"})),
+            })
+            .await;
+        let api = Api::new(&server, Some("ct_cook".into()));
+        let d = tmp("nofire");
+        let mut a = add_args(&d.display().to_string(), "http://127.0.0.1:1");
+        a.new_session = false;
+        a.wait_opencode = None;
+        a.session = Some("ses_1".into());
+        a.fire = None;
+        a.no_fire = true;
+        add(&api, a).await.unwrap();
+        let post = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.method == "POST")
+            .unwrap()
+            .json();
+        // not null (which keeps the station's fire): the explicit marker
+        assert_eq!(post["fire"], UNBIND_FIRE, "{post}");
         let _ = std::fs::remove_dir_all(d);
     }
 
