@@ -183,10 +183,10 @@ async fn a_bound_station_is_woken_only_through_its_fire() {
     );
     assert!(ra.got_wake().await, "fa replays it");
     assert!(rb.stays_quiet().await, "fb does not replay it");
-    // the station says which fire serves it
+    // the station says which fire serves it, lit: fa's relay stream is open
     let (_, list) = w.app.get(&w.doug, "/stations").await;
     assert_eq!(list[0]["fire"], "fa");
-    assert_eq!(list[0]["fire_lit"], false);
+    assert_eq!(list[0]["fire_lit"], true);
 }
 
 #[tokio::test]
