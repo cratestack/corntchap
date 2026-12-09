@@ -1752,9 +1752,16 @@ mod tests {
             fs::read_to_string(agent.join("cook.token")).unwrap(),
             "ct_mcp"
         );
-        let oc = fs::read_to_string(agent.join("opencode.json")).unwrap();
-        assert!(
-            oc.contains(&abs(&agent.join("cook.token")).display().to_string()),
+        // compare the parsed value: the file escapes Windows backslashes
+        let oc: Value =
+            serde_json::from_str(&fs::read_to_string(agent.join("opencode.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            oc["mcp"]["corntchap"]["headers"]["Authorization"],
+            format!(
+                "Bearer {{file:{}}}",
+                abs(&agent.join("cook.token")).display()
+            ),
             "{oc}"
         );
         // worker.json remembers where, so opencode-config rewrites the right file
