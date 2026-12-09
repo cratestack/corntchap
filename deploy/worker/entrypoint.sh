@@ -6,7 +6,7 @@
 # Root is used only to mint (the pool key is root-readable); everything else runs as uid 10001 via setpriv.
 set -euo pipefail
 here=$(dirname "$(readlink -f "$0")")
-# shellcheck source=register.sh
+# shellcheck source=deploy/worker/register.sh
 . "$here/register.sh"
 
 mode=${WORKER_MODE:-all}

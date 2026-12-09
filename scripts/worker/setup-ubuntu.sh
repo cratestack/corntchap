@@ -71,8 +71,8 @@ WORKER_ID="" REPO="" BRANCH="" PUSH_URL="" GIT_CRED_FILE=""
 CLI_VERSION=$CLI_VERSION_DEFAULT OPENCODE_VERSION=$OPENCODE_VERSION_DEFAULT
 REMINT=0 NO_START=0 UNINSTALL=0 RETIRE=0 PURGE=0
 
+need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 while [ $# -gt 0 ]; do
-  need() { [ $# -ge 2 ] || die "$1 needs a value"; }
   case "$1" in
     --server) need "$@"; SERVER=${2%/}; shift 2 ;;
     --pool) need "$@"; POOL=$2; shift 2 ;;
@@ -295,6 +295,7 @@ mint_flags=(--pool "$POOL" --key "$ETC/pool.key" --worker "$WORKER_ID" --dir "$C
 if [ -s "$CFG/worker.json" ] && [ "$REMINT" = 0 ]; then
   log "already minted (worker.json exists); keeping the tokens. Use --remint to rotate them."
   # regenerate only opencode.json (model / LLM settings may have changed)
+  # shellcheck source=/dev/null
   ( set -a; . "$ETC/worker.env"; . "$ETC/opencode.env"; set +a
     "$CLI_BIN" worker opencode-config --dir "$CFG" --opencode-url "http://127.0.0.1:$OPENCODE_PORT" \
       --opencode-password-env OPENCODE_SERVER_PASSWORD --model "$MODEL" \
@@ -302,6 +303,7 @@ if [ -s "$CFG/worker.json" ] && [ "$REMINT" = 0 ]; then
 else
   log "minting worker $WORKER_ID in pool $POOL"
   set +e
+  # shellcheck source=/dev/null
   ( set -a; . "$ETC/worker.env"; . "$ETC/opencode.env"; set +a
     "$CLI_BIN" worker mint "${mint_flags[@]}" --force )
   rc=$?
