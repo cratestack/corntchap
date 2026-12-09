@@ -26,11 +26,13 @@ controllers:
       podManagementPolicy: Parallel
       volumeClaimTemplates:
         - name: state
-          mountPath: /state
+          globalMounts:
+            - path: /state
           accessMode: ReadWriteOnce
           size: 1Gi
         - name: workspace
-          mountPath: /workspace
+          globalMounts:
+            - path: /workspace
           accessMode: ReadWriteOnce
           size: 20Gi
     initContainers:
