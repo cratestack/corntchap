@@ -246,12 +246,9 @@ pub async fn apply(
             .into_iter()
             .collect();
 
-    // Synthetic nodes (no file) and all edges are rebuilt.
+    // All edges are rebuilt. Synthetic nodes (no file: routes, services) are upserted like the others so their
+    // ids stay stable; the ones gone from the snapshot are removed below.
     sqlx::query("delete from kg_edges where repo_id = $1")
-        .bind(repo)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from kg_nodes where repo_id = $1 and file_id is null")
         .bind(repo)
         .execute(&mut *tx)
         .await?;
