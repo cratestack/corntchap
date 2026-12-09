@@ -32,6 +32,10 @@ type StationView {
   ended_at String?
   /// The wake target type of a cloud run: claude-routine, devin, coder, webhook or github-comment.
   target_type String?
+  /// The fire (relay) that serves this session: its wakes reach only that fire. Absent: unbound, any fire of the cook's owner serves it (it binds itself to the fire after that fire's first successful run).
+  fire String?
+  /// The bound fire is lit (seen in the last five minutes, not put out). False when unbound.
+  fire_lit Boolean
   created_at String
   last_woken_at String?
   /// Tasks this station holds a live lease on.

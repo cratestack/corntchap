@@ -15,6 +15,7 @@ use crate::{
     error::{Error, Result},
     service,
     state::{AppState, Principal},
+    stations,
 };
 
 pub const MAX_WAIT_S: i64 = 55;
@@ -86,10 +87,15 @@ pub async fn relay_stream(
                 "select e.seq, e.payload, e.at from events e
                  where e.seq > $1 and e.kind = 'wake'
                    and (e.payload->>'agent_id')::uuid in (select id from principals where owner_id = $2 and kind = 'agent')
+                   -- a wake routed to fires (see stations::wake_fires) goes only to those; one without
+                   -- `fires` (or with null) is for every fire of the owner. Replay is filtered the same way.
+                   and (coalesce(jsonb_typeof(e.payload->'fires'), '') <> 'array'
+                        or e.payload->'fires' @> jsonb_build_array($3::text))
                  order by e.seq limit 100",
             )
             .bind(last)
             .bind(owner)
+            .bind(relay_id.to_string())
             .fetch_all(&state.db)
             .await
             .unwrap_or_default();
@@ -206,6 +212,10 @@ pub struct RunReport {
     /// "started" or "finished"
     pub event: String,
     pub exit_code: Option<i32>,
+    /// The station (st_...) the run resumed, if it was one. A run that ends with exit code 0 binds an
+    /// unbound station of the same owner to this fire.
+    #[serde(default)]
+    pub station: Option<String>,
 }
 
 /// The relay reports which of its owner's agents is awake, so the board can show it.
@@ -245,5 +255,12 @@ pub async fn report_run(
         json!({"agent": r.agent, "exit_code": r.exit_code}),
     )
     .await?;
-    Ok(Json(json!({"ok": true})))
+    let mut adopted = false;
+    if kind == "run.finished"
+        && r.exit_code == Some(0)
+        && let Some(st) = r.station.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        adopted = stations::adopt(&state.db, &relay, st, agent_id).await?;
+    }
+    Ok(Json(json!({"ok": true, "adopted": adopted})))
 }

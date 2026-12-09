@@ -1207,18 +1207,20 @@ pub async fn list_principals_q(
         None => None,
     };
     // the fire's owner (a fire you cannot manage is a 404, as everywhere)
-    let woken_by: Option<Uuid> = match q.woken_by.as_deref() {
+    let woken_by: Option<(Uuid, Uuid)> = match q.woken_by.as_deref() {
         Some(f) => {
-            let owner: Option<Uuid> = sqlx::query_scalar(
-                "select owner_id from principals where kind = 'relay' and name = lower($1) and ($2 or owner_id = $3)",
+            let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(
+                "select id, owner_id from principals where kind = 'relay' and name = lower($1) and ($2 or owner_id = $3)",
             )
             .bind(f)
             .bind(p.is_super_admin())
             .bind(p.id)
             .fetch_optional(db)
-            .await?
-            .flatten();
-            Some(owner.ok_or_else(|| Error::NotFound(format!("no fire named {f}")))?)
+            .await?;
+            let (fire, owner) = row
+                .and_then(|(f, o)| o.map(|o| (f, o)))
+                .ok_or_else(|| Error::NotFound(format!("no fire named {f}")))?;
+            Some((owner, fire))
         }
         None => None,
     };
@@ -1246,8 +1248,12 @@ pub async fn list_principals_q(
            and ($11::bool is null or $11 = coalesce(a.disabled_at is null and a.last_seen_at > now() - interval '5 minutes', false))
            and ($12::uuid is null or not exists (select 1 from team_members m
                                                  where m.principal_id = a.id and m.team_id = $12))
+           -- woken by a fire: its owner's cooks with a relay target that serves it (unbound: any fire),
+           -- or a station bound to it
            and ($13::uuid is null or (a.owner_id = $13
-                and exists (select 1 from wake_targets w where w.agent_id = a.id and w.type = 'relay')))
+                and (exists (select 1 from wake_targets w where w.agent_id = a.id and w.type = 'relay'
+                              and (w.fire_id is null or w.fire_id = $14))
+                     or exists (select 1 from stations st where st.agent_id = a.id and st.fire_id = $14))))
          order by a.name limit $6",
         crate::cloud::fire_and_forget_sql("a.id"),
         dir_filter("a.name", None, 4),
@@ -1264,7 +1270,8 @@ pub async fn list_principals_q(
     .bind(q.state.as_deref())
     .bind(q.lit)
     .bind(not_in)
-    .bind(woken_by)
+    .bind(woken_by.map(|(o, _)| o))
+    .bind(woken_by.map(|(_, f)| f))
     .fetch_all(db)
     .await?;
     Ok(rows)
@@ -1336,6 +1343,7 @@ pub async fn add_wake_target(
     projects: Vec<String>,
     labels: Vec<String>,
     config: Value,
+    fire: Option<&str>,
 ) -> Result<Value> {
     let p = &acting(db, p).await?;
     let mut c = db.acquire().await?;
@@ -1343,6 +1351,20 @@ pub async fn add_wake_target(
     if kind != "agent" {
         return invalid("wake targets belong to agents");
     }
+    // a relay target may be bound to one fire (of the cook's owner): its wakes reach only that fire
+    let fire = fire.map(str::trim).filter(|f| !f.is_empty());
+    let fire_id = match fire {
+        Some(_) if typ != "relay" => return invalid("only a relay target is served by a fire"),
+        Some(f) => {
+            let owner: Option<Uuid> =
+                sqlx::query_scalar("select owner_id from principals where id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *c)
+                    .await?;
+            Some(crate::stations::fire_of(&mut c, owner, f).await?)
+        }
+        None => None,
+    };
     // relays need nothing; cloud targets: the same rules as a cloud setup (src/connect.rs)
     let config = match typ {
         "relay" => config,
@@ -1350,16 +1372,20 @@ pub async fn add_wake_target(
     };
     let tid = Uuid::new_v4();
     let projects: Vec<String> = projects.into_iter().map(|s| s.to_uppercase()).collect();
-    sqlx::query("insert into wake_targets (id, agent_id, type, projects, labels, config) values ($1,$2,$3,$4,$5,$6)")
+    sqlx::query("insert into wake_targets (id, agent_id, type, projects, labels, config, fire_id) values ($1,$2,$3,$4,$5,$6,$7)")
         .bind(tid)
         .bind(id)
         .bind(typ)
         .bind(&projects)
         .bind(&labels)
         .bind(&config)
+        .bind(fire_id)
         .execute(&mut *c)
         .await?;
     let mut out = json!({"id": tid, "agent": agent.to_lowercase(), "type": typ});
+    if let Some(f) = fire {
+        out["fire"] = json!(f.to_lowercase());
+    }
     if typ == "claude-routine" {
         // the routine's own prompt must tell it to act on what corntchap sends
         out["routine_prompt"] = json!(crate::cloud::ROUTINE_PROMPT);
@@ -1386,6 +1412,7 @@ async fn list_wake_targets_q(
     Ok(sqlx::query_scalar(
         // secrets in config are never echoed back
         "select jsonb_build_object('id', id, 'type', type, 'projects', projects, 'labels', labels,
+            'fire', (select f.name from principals f where f.id = wake_targets.fire_id),
             'config', (config - 'token' - 'headers' - 'secret') || coalesce((
                 select jsonb_build_object('session_url', r.session_url) from coder_runs r
                 where r.target_id = wake_targets.id and r.session_url is not null

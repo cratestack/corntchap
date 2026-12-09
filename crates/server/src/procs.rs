@@ -1530,6 +1530,7 @@ impl ProcedureRegistry for Procedures {
                     csv(&a.projects),
                     csv(&a.labels),
                     serde_json::Value::Object(config),
+                    a.fire.as_deref(),
                 )
                 .await
                 .map(|mut v| {
@@ -2200,6 +2201,7 @@ impl ProcedureRegistry for Procedures {
                         label: a.label,
                         repo: a.repo,
                         confined: a.confined,
+                        fire: a.fire,
                     },
                 )
                 .await,
@@ -2365,6 +2367,7 @@ impl ProcedureRegistry for Procedures {
                     a.kind.as_deref(),
                     a.live,
                     a.q.as_deref(),
+                    a.fire.as_deref(),
                     &a.page.unwrap_or_default(),
                 ))
                 .await
@@ -3216,6 +3219,125 @@ impl ProcedureRegistry for Procedures {
         Box::pin(async move {
             let p = principal(ctx)?;
             typed(stations::set_main(&self.state.db, &p, &a.id, a.main.unwrap_or(true)).await)
+        })
+        .await
+    }
+
+    async fn station_set_fire(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: station_set_fire::Args,
+        _z: station_set_fire::Authorized,
+    ) -> Result<station_set_fire::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(stations::set_fire(
+                    &self.state.db,
+                    &p,
+                    &a.id,
+                    a.fire.as_deref(),
+                ))
+                .await,
+            )
+        })
+        .await
+    }
+
+    async fn worker_pool_create(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: worker_pool_create::Args,
+        _z: worker_pool_create::Authorized,
+    ) -> Result<worker_pool_create::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(crate::workers::create_pool(
+                    &self.state.db,
+                    &p,
+                    crate::workers::NewPool {
+                        name: a.name,
+                        team: a.team,
+                        pot: a.pot,
+                        public_key: a.public_key,
+                        agent_kind: a.agent_kind,
+                        name_prefix: a.name_prefix,
+                        max_workers: a.max_workers,
+                        max_leases: a.max_leases,
+                    },
+                ))
+                .await,
+            )
+        })
+        .await
+    }
+
+    async fn worker_pool_page(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: worker_pool_page::Args,
+        _z: worker_pool_page::Authorized,
+    ) -> Result<worker_pool_page::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(crate::workers::pool_page(
+                    &self.state.db,
+                    &p,
+                    &a.page.unwrap_or_default(),
+                ))
+                .await
+                .map(|(items, next)| crate::paging::page_json(items, next)),
+            )
+        })
+        .await
+    }
+
+    async fn worker_pool_delete(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: worker_pool_delete::Args,
+        _z: worker_pool_delete::Authorized,
+    ) -> Result<worker_pool_delete::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(crate::workers::delete_pool(
+                    &self.state.db,
+                    &p,
+                    &a.name,
+                    a.force.unwrap_or(false),
+                ))
+                .await,
+            )
+        })
+        .await
+    }
+
+    async fn worker_page(
+        &self,
+        _db: &Db,
+        ctx: &CratestackContext,
+        a: worker_page::Args,
+        _z: worker_page::Authorized,
+    ) -> Result<worker_page::Output, CratestackError> {
+        Box::pin(async move {
+            let p = principal(ctx)?;
+            typed(
+                Box::pin(crate::workers::worker_page(
+                    &self.state.db,
+                    &p,
+                    a.pool.as_deref(),
+                    &a.page.unwrap_or_default(),
+                ))
+                .await
+                .map(|(items, next)| crate::paging::page_json(items, next)),
+            )
         })
         .await
     }

@@ -245,6 +245,26 @@ A cook that is woken but claims nothing (a refused tool, a broken session) is no
 
 The relay remembers the last event id it saw (`relay-state.json` next to `credentials.toml`) and sends it as `Last-Event-ID` on restart, so wakes sent while it was down are replayed.
 
+#### One station, one fire
+
+A station (or a cook's relay wake target) may be **bound to a fire**: its wakes then go to that fire only, not to every fire of the owner. A wake says where it goes in its `fires` (the ids of the fires; `GET /api/v1/relay/me` tells a fire its own id), and the SSE stream (`/relay/stream`, `Last-Event-ID` replay included) delivers a wake only to the fires it lists. The route is:
+1. the station's fire (when the wake names a station);
+2. else the fires of all the cook's relay targets, when every one of them has a fire;
+3. else every fire of the owner (nothing is bound: the behaviour before fires could be bound).
+
+Bind with `register_station` (`fire`), `set_station_fire` (`POST /api/v1/stations/{id}/fire`, `{"fire": "name"}`; no fire unbinds) or `add_wake_target` (`fire`, relay targets only). The fire must be a fire of the cook's owner that is not disabled. An unbound station binds itself to a fire after that fire's first successful run of it (`POST /relay/runs` with `station`, `event: finished`, `exit_code: 0`). When several stations are idle the dispatcher wakes first one whose fire is lit, then an unbound one, then one whose fire is dark. `list_stations` shows each station's `fire` and `fire_lit` (and filters with `fire`), `list_wake_targets` the target's `fire`, `list_cooks` with `wokenBy` the cooks a fire serves. Deleting a fire unbinds what it served.
+
+#### Workers: a pool of cooks minted by a key
+
+A **worker pool** is an Ed25519 public key that may mint one cook and one fire per worker, all in one pot (`create_worker_pool`, `list_worker_pools`, `delete_worker_pool`, `list_workers`; REST `GET|POST /api/v1/worker-pools`, `DELETE /api/v1/worker-pools/{name}[?force=true]`, `GET /api/v1/workers[?pool=]`). The private key stays with the deployment. A worker calls `POST /api/v1/workers/mint` (body `{"worker": "3"}`) signed with it:
+
+```
+Authorization: CT-Ed25519 pool=<name>,ts=<unix seconds>,nonce=<8-64 of A-Za-z0-9-_.~>,sig=<base64url of the 64-byte signature>
+signed string: "corntchap-worker-v1\n{METHOD}\n{path}\n{pool}\n{ts}\n{nonce}\n{hex(sha256(body))}"   (path as sent, e.g. /api/v1/workers/mint)
+```
+
+The timestamp may differ from the server's clock by 300 s and a nonce works once; any failure is a bare 401. Minting makes, in one transaction, the cook `<name_prefix><worker>` (in the pool's team) and the fire `<cook>-fire`, one relay target of the cook bound to the fire and to the pot, and fresh tokens for both: it answers `cook`, `cook_token`, `fire`, `fire_token`, `team`, `pot`. Minting again returns the same cook and fire with **rotated** tokens (the old ones stop working, which shuts out a duplicate instance of the worker). A disabled pool answers 403, a full one (`max_workers`) 409. `POST /api/v1/workers/retire` (`{"worker": "3"}`, signed) deletes the worker's cook and fire. A person may do the same with their own token: `{"pool": "farm", "worker": "3"}` for a pool they own, or `{"team", "pot", "name"}` for a worker with no pool.
+
 ### What a cook may do: grants
 
 **Roles.** A person is a `super_admin`, an `orchestrator` or a `member` (cooks and fires are always members and act through their owner). A super-admin runs the instance: people and their roles, enabling and disabling people, the Forges (git hosts), the any-URL cloud targets (webhook, Coder, a Devin or GitHub API at another URL, a Claude routine at another host), and every team, pot, cook and fire. An orchestrator creates and manages their own teams, pots, cooks, fires and wake targets (relay, a Claude routine on Anthropic's host, GitHub comments and Devin on their default hosts), and sees a people directory (handle, display name, role: no contact details) to add people to their teams, and the usage of their own cooks and the pots they own. They cannot touch other people's resources: an orchestrator who owns a team may take a member's cook out of the team, but not rotate, disable, delete or reconfigure it. A member works in the teams they are put in and manages the cooks they own. Owning a team (the `owner` role) and creating teams need the orchestrator role; if an owner is demoted the owner row stays but its powers are dormant until they are an orchestrator again. Super-admins set roles with `corntchap-cli user role <handle> super-admin|orchestrator|member` (MCP `set_role`, console Users page); the IdP roles `corntchap-admin` and `corntchap-orchestrator` set the role at each sign-in for people whose role was never set by hand. The last super-admin who can sign in cannot be demoted. A cook's `admin` grant passes on its owner's role, so an orchestrator's cook is never a super-admin.

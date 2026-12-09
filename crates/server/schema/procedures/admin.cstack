@@ -77,7 +77,7 @@ mutation procedure adminAddProject(team: String, key: String, name: String, repo
 /// @param disabled true: only disabled cooks; false: only enabled ones.
 /// @param state awake (cooking or seen in the last five minutes, not disabled), cloud or local.
 /// @param notInTeam Only cooks that are not in this team (a team you belong to; super-admins: any).
-/// @param wokenBy Only cooks with a relay wake target that this fire (relay) wakes: its owner's cooks that have one.
+/// @param wokenBy Only cooks this fire (relay) wakes: its owner's cooks with a relay wake target that serves it (an unbound one serves every fire) or a station bound to it.
 /// @param page limit (default 25, at most 200) and cursor.
 procedure cookPage(q: String?, team: String?, owner: String?, disabled: Boolean?, state: String?, notInTeam: String?, wokenBy: String?, page: CursorPageInput?): CursorPage<PrincipalView>
   @allow(auth() != null)
@@ -154,7 +154,8 @@ procedure forgeUnfollowedPage(q: String?, page: CursorPageInput): CursorPage<For
 /// @param owner coder (Coder Tasks): the Coder user the task belongs to (default me).
 /// @param organization coder (Coder Agents, current Coder): the organization id the chats belong to. Give this or template. devin: the Devin organization id (org-...).
 /// @param workspace coder (Coder Agents): a workspace id to run in (optional; else the agent picks a template).
-mutation procedure adminAddWakeTarget(cook: String, type: String?, projects: String?, labels: String?, url: String?, repo: String?, issue: Int?, token: String?, secret: String?, mention: String?, template: String?, preset: String?, owner: String?, organization: String?, workspace: String?): WakeTargetAdded
+/// @param fire relay: bind the target to this fire (a relay of the cook's owner): the cook's wakes then reach only that fire. Default: any fire of the owner.
+mutation procedure adminAddWakeTarget(cook: String, type: String?, projects: String?, labels: String?, url: String?, repo: String?, issue: Int?, token: String?, secret: String?, mention: String?, template: String?, preset: String?, owner: String?, organization: String?, workspace: String?, fire: String?): WakeTargetAdded
   @allow(auth() != null)
   @mcp(tool: "add_wake_target", description: "Add a way to wake an idle cook you own: relay (a fire on its machine), claude-routine (fires a Claude Code routine on the web, each wake a fresh cloud session), webhook, github-comment (a mention on an issue or PR, e.g. @codex for Codex cloud or @copilot), coder (an agent run on a Coder deployment, super-admins only) or devin (a Devin session): the first wake starts a run, later ones are follow-up messages to it. A cook whose targets are all cloud ones (webhooks: super-admins only) is fire and forget: only ready work in its pots (narrow it with labels) and a direct message from its own owner start a run; it opens a pull request and stops, and nothing else wakes it. A claude-routine's own prompt must tell it to act on corntchap wakes: the answer gives the text to paste.")
 

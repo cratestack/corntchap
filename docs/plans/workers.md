@@ -21,7 +21,7 @@ Status: planned, paused for the knowledge graph. Versions were checked on 2026-1
 
 ## 1a. Server: one station, one fire
 
-- **Migration `0044_fire_routing_workers.sql`:**
+- **Migration `0046_fire_routing_workers.sql`** (0044 and 0045 went to the code graph):
   - `stations.fire_id`, `wake_targets.fire_id` (FK to principals, on delete set null);
   - tables `worker_pools` (name, owner, team, pot, agent_kind, name_prefix, max_workers, max_leases, public_key bytea(32), disabled_at), `workers` (pool, worker, cook_id, fire_id) and `worker_mint_nonces`.
 - **Routing:** `stations::wake_fires(agent, station)` finds where a wake goes:
@@ -71,6 +71,34 @@ Status: planned, paused for the knowledge graph. Versions were checked on 2026-1
   - buildah native amd64/arm64;
   - a smoke run (server and Postgres, the container's fire lights up, the station is bound, the wake reaches only it and not a decoy fire);
   - a manifest push to ghcr on release.
+
+## Contract as built (1a)
+
+- **Signing:** header `Authorization: CT-Ed25519 pool=<name>,ts=<unix s>,nonce=<8-64 chars of A-Za-z0-9-_.~>,sig=<base64url, no padding, of the 64-byte signature>` (standard base64 and padding are accepted too). `path` in the signed string is the request path as sent, without the query: `/api/v1/workers/mint`. Every failure of a signed request (unknown pool, bad signature, stale `ts`, reused nonce) is a bare 401; a disabled pool is 403; a full pool 409.
+- **Pool public key** (`public_key` of `POST /worker-pools`): the 32 raw bytes in base64 (either alphabet) or hex, or its SPKI DER in base64, or a `BEGIN PUBLIC KEY` PEM.
+- **`POST /api/v1/workers/mint`** answers `{pool, worker, cook, cook_token, fire, fire_token, target, team, pot, agent_kind, max_leases, created}`. Pool-signed body: `{"worker": "3"}` (worker id: lower-case letters, digits, `.`, `_`, `-`, at most 40; cook = `name_prefix` + worker, fire = cook + `-fire`). Person (bearer) body: `{"pool": "farm", "worker": "3"}` for a pool they own, or `{"team", "pot", "name", "agent_kind"?, "max_leases"?}` for a worker with no pool (cook = `name`, fire = `name-fire`). Minting again rotates both tokens (`created: false`).
+- **`POST /api/v1/workers/retire`**: same two callers; bodies `{"worker": "3"}` (signed), `{"pool", "worker"}` or `{"name"}` (person). Answers `{retired, worker, cook, fire}`.
+- **`GET /api/v1/workers[?pool=]`**: `[{pool, worker, cook, fire, fire_lit, last_seen_at, team, pot, owner, created_at, minted_at}]`. **`GET|POST /api/v1/worker-pools`**: `{name, team, pot, public_key, agent_kind?, name_prefix?, max_workers?, max_leases?}`; **`DELETE /api/v1/worker-pools/{name}[?force=true]`** (409 while it has workers unless forced).
+- **`GET /api/v1/relay/me`** (a fire's token): `{id, name, owner}`; `id` is what `fires` in a wake lists.
+- **Fire routing:** `POST /api/v1/stations` takes `fire` (name); `POST /api/v1/stations/{id}/fire` takes `{"fire": "name"}` (no fire: unbind); `POST /api/v1/agents/{cook}/wake-targets` takes `fire`; stations and wake targets show `fire` (name), stations also `fire_lit`. `POST /api/v1/relay/runs` takes `station` and answers `{ok, adopted}`. The SSE `wake` data has `station.fire` (fire id or null); the stored wake event has `fires` (array of fire ids, or null for every fire).
+
+## Test vector
+
+For the signer of the CLI and the container scripts (also in `crates/server/tests/workers.rs`, checked against the `cryptography` Python package):
+
+```
+private key (seed, hex)  000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+public key (hex)         03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+method / path            POST /api/v1/workers/mint
+pool / ts / nonce        farm / 1700000000 / n0nce-abc123
+body                     {"worker":"3"}
+sha256(body) (hex)       c42e574057cff1aad8ee6273ac719a6c5c70cf6e338516300eeeaf34da7819b0
+signed string            "corntchap-worker-v1\nPOST\n/api/v1/workers/mint\nfarm\n1700000000\nn0nce-abc123\nc42e574057cff1aad8ee6273ac719a6c5c70cf6e338516300eeeaf34da7819b0"
+signature (hex)          d5fca5133cd0ffb8b196abed05a7f5f51456c2a7cf2b365da5261ad2945caee47b01c53e987c414c5e5a03a009f79388d0a232ae10e8ba5b9f01bf20ca9c4e01
+signature (base64url)    1fylEzzQ_7ixlqvtBaf19RRWwqfPKzZdpSYa0pRcruR7AcU-mHxBTF5aA6AJ95OI0KIyrhDoulufAb8gypxOAQ
+```
+
+The signed string has real newlines (`\n` above) and no trailing newline. Ed25519 is deterministic, so the signature is fixed.
 
 ## Order
 

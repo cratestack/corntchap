@@ -16,7 +16,7 @@ use crate::{
     files, menus, pantry, questions, reviews,
     service::{self, NewTask, TaskEdit},
     state::{AppState, Principal},
-    stations, stream,
+    stations, stream, workers,
 };
 
 type Auth = Authn<Principal>;
@@ -86,6 +86,16 @@ pub fn routes() -> Router<AppState> {
         .route("/stations", get(stations_list).post(stations_add))
         .route("/stations/{id}", delete(stations_remove))
         .route("/stations/{id}/main", post(stations_main))
+        .route("/stations/{id}/fire", post(stations_fire))
+        .route("/workers", get(workers::workers_list))
+        .route("/workers/mint", post(workers::mint))
+        .route("/workers/retire", post(workers::retire))
+        .route(
+            "/worker-pools",
+            get(workers::pools_list).post(workers::pools_add),
+        )
+        .route("/worker-pools/{name}", delete(workers::pools_delete))
+        .route("/relay/me", get(workers::relay_me))
         .route(
             "/projects/{key}/questions",
             get(questions_list).post(questions_ask),
@@ -635,6 +645,7 @@ async fn stations_add(State(st): State<AppState>, Authn(p): Auth, Json(b): Json<
         label: s(&b, "label"),
         repo: s(&b, "repo"),
         confined: b["confined"].as_bool(),
+        fire: s(&b, "fire"),
     };
     ok(stations::register(&st.db, &p.worker()?, n).await?)
 }
@@ -651,6 +662,18 @@ async fn stations_main(
 ) -> J {
     let main = body.and_then(|Json(b)| b["main"].as_bool()).unwrap_or(true);
     ok(stations::set_main(&st.db, &p.worker()?, &id, main).await?)
+}
+
+/// `{fire: "name"}` binds the station to that fire (a relay of the cook's owner); `{fire: null}` or
+/// no body unbinds it (any fire of the owner serves it).
+async fn stations_fire(
+    State(st): State<AppState>,
+    Authn(p): Auth,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> J {
+    let fire = body.and_then(|Json(b)| s(&b, "fire"));
+    ok(stations::set_fire(&st.db, &p.worker()?, &id, fire.as_deref()).await?)
 }
 
 // ---- the question pool ----
@@ -1237,6 +1260,7 @@ async fn targets_add(
         arr(&b, "projects"),
         arr(&b, "labels"),
         b.get("config").cloned().unwrap_or(json!({})),
+        s(&b, "fire").as_deref(),
     )
     .await?)
 }

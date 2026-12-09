@@ -1553,6 +1553,12 @@ pub async fn wake_from(
         Some(s) => stations::payload_of(&mut *c, s).await?,
         None => None,
     };
+    // where it goes: the station's fire, else its targets' fires, else every fire of the owner
+    let fires = if cloud {
+        None
+    } else {
+        stations::wake_fires(&mut *c, agent, stations::payload_fire(st.as_ref())).await?
+    };
     let news = crate::pantry::news(&mut *c, agent, project).await?;
     let text = match news["count"].as_u64().unwrap_or(0) {
         0 => text.to_string(),
@@ -1605,7 +1611,7 @@ pub async fn wake_from(
         "wake",
         Some(crate::state::RESTAURANT),
         json!({"agent": name, "agent_id": agent, "project": key, "station": st, "text": text, "reason": reason,
-               "task": task_ref}),
+               "task": task_ref, "fires": fires}),
     )
     .await?;
     // who was woken, for the record: the cook, and the session when there is one
