@@ -1302,14 +1302,17 @@ mod tests {
         assert_eq!(m["type"], "remote");
         assert_eq!(m["url"], "https://corn.example.com/mcp/PAY");
         assert_eq!(m["oauth"], false);
-        // the path as this OS writes it (a backslash before cook.token on Windows)
+        // the absolute path as this OS writes it (on Windows /var/... gets a drive and backslashes)
         assert_eq!(
             m["headers"]["Authorization"],
-            format!("Bearer {{file:{}}}", d.join("cook.token").display())
+            format!("Bearer {{file:{}}}", abs(&d.join("cook.token")).display())
         );
         let p = &v["provider"]["llm"];
         assert_eq!(p["options"]["baseURL"], "{env:WORKER_LLM_BASE_URL}");
-        assert_eq!(p["options"]["apiKey"], "{file:/etc/w/llm.key}");
+        assert_eq!(
+            p["options"]["apiKey"],
+            format!("{{file:{}}}", abs(Path::new("/etc/w/llm.key")).display())
+        );
         assert!(p["models"]["qwen3-coder"].is_object());
         assert_eq!(v["model"], "llm/qwen3-coder");
         // no secret value appears in it
