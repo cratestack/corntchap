@@ -437,10 +437,10 @@ async fn a_super_admin_shares_a_graph_with_another_team() {
         &w.app,
         &w.bob,
         "get_symbol",
-        json!({"project": "OTH", "symbol": "area"}),
+        json!({"project": "OTH", "symbol": "total"}),
     )
     .await;
-    assert_eq!(sym["symbol"]["name"], "area", "{sym}");
+    assert_eq!(sym["symbol"]["name"], "total", "{sym}");
     let l = tool(
         &w.app,
         &w.alice,
