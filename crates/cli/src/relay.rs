@@ -988,6 +988,7 @@ pub async fn doctor(full: bool) -> Result<()> {
             }
         }
     }
+    doctor_service();
     let cfg = match cfg {
         Ok(c) => c,
         Err(e) => {
@@ -1174,12 +1175,98 @@ fn xml_escape(s: &str) -> String {
 const NO_SERVICE_ON_WINDOWS: &str =
     "not supported on Windows; run `corntchap-cli fire` in a terminal or as a scheduled task";
 
+/// The program path `fire install` writes into the service. `current_exe` follows symlinks, so under
+/// Homebrew it is the versioned `Cellar/corntchap-cli/<version>/bin/corntchap-cli`, which the next
+/// `brew upgrade` deletes (the service then fails with `203/EXEC`). Prefer the first entry on `path`
+/// with the same file name that leads to the same file (Homebrew's `bin/` link survives upgrades);
+/// keep `exe` when none does. `same` is injected so this can be tested anywhere.
+fn service_exe(
+    exe: &std::path::Path,
+    path: Option<&std::ffi::OsStr>,
+    same: &dyn Fn(&std::path::Path, &std::path::Path) -> bool,
+) -> PathBuf {
+    let (Some(name), Some(path)) = (exe.file_name(), path) else {
+        return exe.to_path_buf();
+    };
+    std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join(name))
+        .find(|c| c.as_path() == exe || same(c, exe))
+        .unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// Both paths exist and resolve to the same file.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The program the installed service starts: the first word of `ExecStart=` in the systemd unit,
+/// or the first `<string>` of `ProgramArguments` in the launchd plist.
+fn unit_program(platform: Platform, text: &str) -> Option<String> {
+    match platform {
+        Platform::Linux => text.lines().find_map(|l| {
+            let cmd = l.trim().strip_prefix("ExecStart=")?;
+            // systemd prefixes (`-`, `@`, `:`, `+`, `!`) change how it runs, not what
+            let cmd = cmd.trim_start_matches(['-', '@', ':', '+', '!']);
+            cmd.split_whitespace().next().map(String::from)
+        }),
+        Platform::Mac => {
+            let args = text.split("<key>ProgramArguments</key>").nth(1)?;
+            let first = args.split("<string>").nth(1)?.split("</string>").next()?;
+            Some(
+                first
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&"),
+            )
+        }
+    }
+}
+
+/// The `fire doctor` line on the program the installed service starts.
+fn service_check(platform: Platform, unit: &std::path::Path, text: &str, exists: bool) -> String {
+    let Some(prog) = unit_program(platform, text) else {
+        return format!(
+            "warn {}: no program found in it: run `corntchap-cli fire install` again",
+            unit.display()
+        );
+    };
+    if !exists {
+        format!(
+            "FAIL service runs {prog}, which does not exist (an upgrade removes old versions): run `corntchap-cli fire install` again, then restart the service"
+        )
+    } else if prog.contains("/Cellar/") {
+        format!(
+            "warn service runs {prog}, a versioned Homebrew path the next upgrade deletes: run `corntchap-cli fire install` again"
+        )
+    } else {
+        format!("ok   service runs {prog}")
+    }
+}
+
+/// Report on the service `fire install` wrote, if there is one.
+fn doctor_service() {
+    if cfg!(windows) {
+        return;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let platform = Platform::current();
+    let unit = unit_path(platform, &home);
+    let Ok(text) = std::fs::read_to_string(&unit) else {
+        return;
+    };
+    let exists = unit_program(platform, &text).is_some_and(|p| std::path::Path::new(&p).is_file());
+    println!("{}", service_check(platform, &unit, &text, exists));
+}
+
 /// systemd user unit (Linux) or launchd agent (macOS) so the relay starts at login.
 pub fn install() -> Result<()> {
     if cfg!(windows) {
         bail!(NO_SERVICE_ON_WINDOWS);
     }
-    let exe = std::env::current_exe()?;
+    let exe = service_exe(&std::env::current_exe()?, Some(&search_path()), &same_file);
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no home directory"))?;
     if cfg!(target_os = "macos") {
         let path = unit_path(Platform::Mac, &home);
@@ -1930,5 +2017,45 @@ mod tests {
             )),
             Some("/x/tool.CMD".to_string())
         );
+    }
+
+    #[test]
+    fn install_prefers_the_path_entry_that_survives_upgrades() {
+        let cellar =
+            Path::new("/home/linuxbrew/.linuxbrew/Cellar/corntchap-cli/0.2.0/bin/corntchap-cli");
+        let link = "/home/linuxbrew/.linuxbrew/bin/corntchap-cli";
+        let path = std::env::join_paths(["relative", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin"])
+            .unwrap();
+        let slash = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
+        // Homebrew's bin/ link leads to the Cellar binary: write the link, not the versioned path
+        let brew =
+            |a: &Path, b: &Path| a.to_string_lossy().replace('\\', "/") == link && b == cellar;
+        assert_eq!(slash(service_exe(cellar, Some(&path), &brew)), link);
+        // a corntchap-cli on PATH that is another binary is not used, nor is a relative directory
+        assert_eq!(service_exe(cellar, Some(&path), &|_, _| false), cellar);
+        assert_eq!(service_exe(cellar, None, &brew), cellar);
+        let rel = std::env::join_paths(["relative"]).unwrap();
+        assert_eq!(service_exe(cellar, Some(&rel), &|_, _| true), cellar);
+    }
+
+    #[test]
+    fn doctor_reads_the_program_the_service_starts() {
+        let unit = "[Service]\nExecStart=-/opt/bin/corntchap-cli relay\nRestart=always\n";
+        assert_eq!(
+            unit_program(Platform::Linux, unit).as_deref(),
+            Some("/opt/bin/corntchap-cli")
+        );
+        assert_eq!(unit_program(Platform::Linux, "[Service]\n"), None);
+        let plist = "<key>Label</key><string>dev.corntchap.relay</string>\n<key>ProgramArguments</key><array><string>/a&amp;b/corntchap-cli</string><string>relay</string></array>";
+        assert_eq!(
+            unit_program(Platform::Mac, plist).as_deref(),
+            Some("/a&b/corntchap-cli")
+        );
+        let at = Path::new("/u");
+        let cellar = "ExecStart=/home/linuxbrew/.linuxbrew/Cellar/corntchap-cli/0.2.0/bin/corntchap-cli relay";
+        assert!(service_check(Platform::Linux, at, cellar, false).starts_with("FAIL"));
+        assert!(service_check(Platform::Linux, at, cellar, true).starts_with("warn"));
+        assert!(service_check(Platform::Linux, at, unit, true).starts_with("ok"));
+        assert!(service_check(Platform::Linux, at, "", true).starts_with("warn"));
     }
 }
