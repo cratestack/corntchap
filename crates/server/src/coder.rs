@@ -53,6 +53,7 @@ fn fail(error: impl Into<String>) -> Failed {
     Failed {
         error: error.into(),
         retry_after: None,
+        withheld: false,
     }
 }
 
@@ -112,6 +113,7 @@ impl Client<'_> {
         Err(Failed {
             error: format!("Coder: HTTP {status}: {}", cut(&detail, 300)),
             retry_after,
+            withheld: false,
         })
     }
 }

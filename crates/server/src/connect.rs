@@ -476,6 +476,47 @@ pub fn cloud_config(kind: &str, c: &Value, super_admin: bool) -> Result<Value> {
             }
             Ok(out)
         }
+        "github-copilot" => {
+            let token = get("token")
+                .or_else(|| get("access_token"))
+                .ok_or_else(|| {
+                    Error::Invalid(
+                        "token is required: a GitHub token allowed to run Copilot coding agent tasks"
+                            .into(),
+                    )
+                })?;
+            let mut out = json!({"token": token});
+            if let Some(repo) = get("repo") {
+                let parts: Vec<&str> = repo.split('/').collect();
+                if parts.len() != 2
+                    || parts
+                        .iter()
+                        .any(|x| x.is_empty() || x.contains(char::is_whitespace))
+                {
+                    return invalid("repo is owner/name");
+                }
+                out["repo"] = json!(repo);
+            }
+            if let Some(model) = get("model") {
+                out["model"] = json!(model);
+            }
+            if let Some(agent) = get("custom_agent") {
+                out["custom_agent"] = json!(agent);
+            }
+            if let Some(api) = get("api_url") {
+                if !super_admin {
+                    return Err(Error::Forbidden(
+                        "only a super-admin can point GitHub Copilot at another API (api_url)"
+                            .into(),
+                    ));
+                }
+                if !(api.starts_with("https://") || api.starts_with("http://")) {
+                    return invalid("api_url must be http(s)");
+                }
+                out["api_url"] = json!(api.trim_end_matches('/'));
+            }
+            Ok(out)
+        }
         "webhook" => {
             if !super_admin {
                 return Err(Error::Forbidden(
@@ -494,7 +535,9 @@ pub fn cloud_config(kind: &str, c: &Value, super_admin: bool) -> Result<Value> {
             }
             Ok(out)
         }
-        _ => invalid("type must be relay, webhook, claude-routine, github-comment, coder or devin"),
+        _ => invalid(
+            "type must be relay, webhook, claude-routine, github-comment, coder, devin or github-copilot",
+        ),
     }
 }
 

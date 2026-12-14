@@ -15,6 +15,8 @@
 //!   pot are follow-up messages to it.
 //! - `devin`: a Devin session (see devin.rs): the first wake creates it, later ones for the same
 //!   pot are follow-up messages to it.
+//! - `github-copilot`: a GitHub Copilot Coding Agent task (see copilot.rs): resolves the target
+//!   repository dynamically from the pot and ready tasks.
 //! - `webhook`: JSON `{text, agent, project, reasons, wakes}` to your endpoint, signed with
 //!   `X-Corntchap-Signature: sha256=<hmac>` when the target has a `secret`.
 
@@ -34,6 +36,7 @@ pub const CLOUD_TYPES: &[&str] = &[
     "claude-routine",
     "coder",
     "devin",
+    "github-copilot",
 ];
 
 /// SQL predicate on a cook: it is fire and forget, that is, it has cloud wake targets and no relay
@@ -116,6 +119,9 @@ pub struct Failed {
     pub error: String,
     /// The endpoint asked to wait (HTTP 429 `Retry-After`).
     pub retry_after: Option<Duration>,
+    /// The wake was withheld before calling the remote service (e.g., `no_repo`), so no
+    /// `wake.failed` event or retry should follow.
+    pub withheld: bool,
 }
 
 /// The texts for one wake: everything (`full`, for your own endpoints) and a pointer without any
@@ -141,6 +147,7 @@ pub async fn deliver(
     let fail = |e: String| Failed {
         error: e,
         retry_after: None,
+        withheld: false,
     };
     // the wake text the request carries, in characters
     let mut chars = 0usize;
@@ -149,6 +156,9 @@ pub async fn deliver(
     }
     if typ == "devin" {
         return crate::devin::deliver(state, target, config, project, text, station).await;
+    }
+    if typ == "github-copilot" {
+        return crate::copilot::deliver(state, target, config, agent, project, text, station).await;
     }
     let req = match typ {
         "webhook" => {
@@ -259,6 +269,7 @@ pub async fn deliver(
     Err(Failed {
         error: format!("HTTP {status}: {}", cut(&detail, 300)),
         retry_after,
+        withheld: false,
     })
 }
 
@@ -495,6 +506,7 @@ mod tests {
             ("routine", ROUTINE_PROMPT),
             ("coder", crate::coder::CODER_PROMPT),
             ("devin", crate::devin::DEVIN_PROMPT),
+            ("github-copilot", crate::copilot::COPILOT_PROMPT),
         ] {
             assert!(p.starts_with(CLOUD_CONTRACT), "{name}");
             assert!(

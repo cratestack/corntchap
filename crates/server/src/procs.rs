@@ -109,17 +109,28 @@ fn wake_target_views(v: serde_json::Value) -> serde_json::Value {
         rows.into_iter()
             .map(|mut w| {
                 let c = w["config"].take();
-                let target = c["url"].as_str().map(str::to_string).or_else(|| {
-                    c["repo"].as_str().map(|r| match &c["issue"] {
-                        serde_json::Value::Null => r.to_string(),
-                        i => format!(
-                            "{r}#{}",
-                            i.as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| i.to_string())
-                        ),
+                let target = c["url"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        c["repo"].as_str().map(|r| match &c["issue"] {
+                            serde_json::Value::Null => r.to_string(),
+                            i => format!(
+                                "{r}#{}",
+                                i.as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| i.to_string())
+                            ),
+                        })
                     })
-                });
+                    .or_else(|| {
+                        (w["type"].as_str() == Some("github-copilot")).then(|| {
+                            c["api_url"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| "pot repositories".into())
+                        })
+                    });
                 // the latest run's page, kept only when it passes `safe_session_url` for the target's type
                 // (https on the type's own domain): `config` is user-supplied, so it is vetted here again
                 let session_url = c["session_url"].as_str().and_then(|u| {
