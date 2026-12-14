@@ -70,6 +70,20 @@ async fn world() -> World {
         .execute(&app.state.db)
         .await
         .unwrap();
+    app.post(&alice, "/relays", json!({"name": "alice-fire"}))
+        .await;
+    sqlx::query(
+        "update principals set last_seen_at = now() where name = 'alice-fire' and kind = 'relay'",
+    )
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    app.post(
+        &alice,
+        "/stations",
+        json!({"cook": "bob", "project": "PAY", "runtime": "claude-code", "session": "ses_bob"}),
+    )
+    .await;
     World {
         app,
         root,

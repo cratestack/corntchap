@@ -1925,19 +1925,24 @@ pub async fn comment(
         json!({}),
     )
     .await?;
-    let (woken, not_woken) = notify_comment(&mut tx, p, &t, body, comment_id, seq).await?;
+    let (woken, not_woken, no_target) =
+        notify_comment(&mut tx, p, &t, body, comment_id, seq).await?;
     tx.commit().await?;
     let mut out = json!({"ok": true, "woken": woken});
-    if let Some(n) = crate::pass::not_woken_note(&not_woken) {
-        out["note"] = json!(n);
+    let mut notes: Vec<String> = vec![];
+    notes.extend(crate::pass::not_woken_note(&not_woken));
+    notes.extend(crate::pass::no_target_note(&no_target));
+    if !notes.is_empty() {
+        out["note"] = json!(notes.join(" "));
     }
     Ok(out)
 }
 
 /// A comment reaches the cook responsible for the task (the one holding it, parked on it waiting
 /// for an answer, or the one that last held it) and the cooks it @mentions, on the session that
-/// holds the task when there is one. Never the commenter itself. Returns who was woken and the
-/// fire-and-forget cooks that were not (they only take ready work).
+/// holds the task when there is one. Never the commenter itself. Returns who was woken, the
+/// fire-and-forget cooks that were not (they only take ready work), and cloud cooks with no wake
+/// target configured.
 async fn notify_comment(
     c: &mut PgConnection,
     p: &Principal,
@@ -1945,9 +1950,9 @@ async fn notify_comment(
     body: &str,
     comment_id: Uuid,
     seq: i64,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
     if t.status == "cancelled" {
-        return Ok((vec![], vec![]));
+        return Ok((vec![], vec![], vec![]));
     }
     let (title, team, responsible): (String, Uuid, Option<Uuid>) = sqlx::query_as(
         "select t.title, pr.team_id,
@@ -1991,6 +1996,7 @@ async fn notify_comment(
     }
     let mut woken: Vec<String> = vec![];
     let mut not_woken: Vec<String> = vec![];
+    let mut no_target: Vec<String> = vec![];
     let mut seen = std::collections::BTreeSet::new();
     for (agent, prompt) in targets {
         if agent == p.id || !seen.insert(agent) {
@@ -2015,7 +2021,11 @@ async fn notify_comment(
         )
         .await?;
         if w["woken"] == false {
-            not_woken.push(name);
+            if w["no_target"] == true {
+                no_target.push(name);
+            } else {
+                not_woken.push(name);
+            }
             continue;
         }
         // A person's comment waits for an answer; unanswered, the cook's main station hears again.
@@ -2035,7 +2045,7 @@ async fn notify_comment(
         }
         woken.push(name);
     }
-    Ok((woken, not_woken))
+    Ok((woken, not_woken, no_target))
 }
 
 async fn add_comment(c: &mut PgConnection, t: &TaskRef, author: Uuid, body: &str) -> Result<Uuid> {
