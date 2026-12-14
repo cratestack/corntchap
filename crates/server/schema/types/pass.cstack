@@ -21,7 +21,7 @@ type PassMessageView {
   task String?
   at String
   /// Who posting it woke, kept with the message: each cook, and the session (station) it reached.
-  /// Set on the message you just posted when a fire-and-forget cook was involved: it was started by its owner's message and does not stay to chat, it was not woken (a mention; it only takes ready work), or no cloud target of it serves the pot.
+  /// Set on the message you just posted when a fire-and-forget cook was involved or a wake reachability warning applies (`no_target`, `no_fire`, `no_station`, or `uncovered`).
   note String?
   woken WokenRef[]
   /// The session (station) that wrote it, when the cook said which: a cook can run several.
@@ -69,6 +69,9 @@ type WokenRef {
   label String?
   /// A cloud cook (a Claude routine, a GitHub mention, a webhook): fire and forget, each wake a fresh run that answers once.
   cloud Boolean?
+  /// Reachability warning when the wake was queued but may not land right away:
+  /// `no_fire` (no lit fire of the cook's owner) or `no_station` (no registered station in this pot; relies on a local `[[target]]`).
+  warning String?
 }
 
 /// One of your direct conversations in a pot.

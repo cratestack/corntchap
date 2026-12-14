@@ -259,6 +259,7 @@ pub async fn post(db: &PgPool, p: &Principal, a: Post) -> Result<Value> {
              the other sessions are reading it too.",
             pr.key, pr.key
         );
+        let mut no_target: Vec<String> = vec![];
         for (agent, name, station, sref) in rows {
             let own = match (own_station, station) {
                 (Some(mine), Some(st)) => st == mine,
@@ -268,22 +269,30 @@ pub async fn post(db: &PgPool, p: &Principal, a: Post) -> Result<Value> {
             if own {
                 continue;
             }
-            reached.push(
-                wake(
-                    &mut tx,
-                    pr.id,
-                    &pr.key,
-                    agent,
-                    station,
-                    task,
-                    &prompt,
-                    "broadcast",
-                )
-                .await?,
-            );
+            let w = wake(
+                &mut tx,
+                pr.id,
+                &pr.key,
+                agent,
+                station,
+                task,
+                &prompt,
+                "broadcast",
+            )
+            .await?;
+            if w["woken"] == false {
+                if w["no_target"] == true
+                    && let Some(n) = w["cook"].as_str()
+                    && !no_target.iter().any(|x| x == n)
+                {
+                    no_target.push(n.to_string());
+                }
+            } else {
+                reached.push(w);
+            }
             let _ = (name, sref);
         }
-        let out = record_woken(&mut tx, id, &reached, &[], &[], &pr.key).await?;
+        let out = record_woken(&mut tx, id, &reached, &[], &[], &no_target, &pr.key).await?;
         tx.commit().await?;
         return Ok(out);
     }
@@ -292,6 +301,7 @@ pub async fn post(db: &PgPool, p: &Principal, a: Post) -> Result<Value> {
     let mut woken: BTreeSet<Uuid> = BTreeSet::new();
     let mut not_woken: Vec<String> = vec![];
     let mut uncovered: Vec<String> = vec![];
+    let mut no_target: Vec<String> = vec![];
     let targets: Vec<(Uuid, bool)> = match &to {
         Some((id, _)) => vec![(*id, true)],
         None => {
@@ -357,7 +367,9 @@ pub async fn post(db: &PgPool, p: &Principal, a: Post) -> Result<Value> {
         .await?;
         if w["woken"] == false {
             if let Some(n) = w["cook"].as_str() {
-                if w["uncovered"] == true {
+                if w["no_target"] == true {
+                    no_target.push(n.to_string());
+                } else if w["uncovered"] == true {
                     uncovered.push(n.to_string());
                 } else {
                     not_woken.push(n.to_string());
@@ -367,19 +379,24 @@ pub async fn post(db: &PgPool, p: &Principal, a: Post) -> Result<Value> {
             reached.push(w);
         }
     }
-    let out = record_woken(&mut tx, id, &reached, &not_woken, &uncovered, &pr.key).await?;
+    let out = record_woken(
+        &mut tx, id, &reached, &not_woken, &uncovered, &no_target, &pr.key,
+    )
+    .await?;
     tx.commit().await?;
     Ok(out)
 }
 
 /// Keep who a message woke with the message itself, so every reader sees it. The sender is told
-/// about the fire-and-forget cooks it did not wake (`not_woken`) or started (`woken`).
+/// about the fire-and-forget cooks it did not wake (`not_woken`) or started (`woken`), plus any
+/// wake reachability warnings (`no_target`, `no_fire`, `no_station`).
 async fn record_woken(
     c: &mut PgConnection,
     id: Uuid,
     woken: &[Value],
     not_woken: &[String],
     uncovered: &[String],
+    no_target: &[String],
     pot: &str,
 ) -> Result<Value> {
     sqlx::query("update pass_messages set woken = $2 where id = $1")
@@ -388,19 +405,21 @@ async fn record_woken(
         .execute(&mut *c)
         .await?;
     let mut out = one(c, id).await?;
-    if let Some(n) = cloud_note(woken, not_woken, uncovered, pot) {
+    if let Some(n) = wake_note(woken, not_woken, uncovered, no_target, pot) {
         out["note"] = json!(n);
     }
     Ok(out)
 }
 
-/// What the sender should know about fire-and-forget cooks: the ones a message started (it came
-/// from their owner), the ones it did not wake (a mention) and the ones no cloud target of which
-/// serves the pot (`uncovered`).
-pub fn cloud_note(
+/// What the sender should know about fire-and-forget cooks and wake reachability: the ones a
+/// message started (owner's direct message), the ones it did not wake (a mention, an uncovered
+/// pot, or a cloud cook with no wake target), and local wakes without a lit fire or registered
+/// station.
+pub fn wake_note(
     woken: &[Value],
     not_woken: &[String],
     uncovered: &[String],
+    no_target: &[String],
     pot: &str,
 ) -> Option<String> {
     let mut started: Vec<&str> = woken
@@ -425,7 +444,48 @@ pub fn cloud_note(
             if uncovered.len() == 1 { "is" } else { "are" },
         ));
     }
+    notes.extend(no_target_note(no_target));
+    let mut no_fire: Vec<&str> = vec![];
+    let mut no_station: Vec<&str> = vec![];
+    for w in woken {
+        let Some(cook) = w["cook"].as_str() else {
+            continue;
+        };
+        match w["warning"].as_str() {
+            Some("no_fire") if !no_fire.contains(&cook) => no_fire.push(cook),
+            Some("no_station") if !no_station.contains(&cook) => no_station.push(cook),
+            _ => {}
+        }
+    }
+    if !no_fire.is_empty() {
+        notes.push(format!(
+            "{} {} no lit fire right now: the wake is queued and will be delivered when a fire reconnects.",
+            no_fire.join(", "),
+            if no_fire.len() == 1 { "has" } else { "have" },
+        ));
+    }
+    if !no_station.is_empty() {
+        notes.push(format!(
+            "{} {} no registered station in {pot}: delivery relies on a local [[target]] in config.toml (run `corntchap-cli station scan --pot {pot}` to register a session).",
+            no_station.join(", "),
+            if no_station.len() == 1 { "has" } else { "have" },
+        ));
+    }
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// The note for cloud cooks with no wake target configured.
+pub fn no_target_note(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        let one = names.len() == 1;
+        format!(
+            "{} {} no wake target configured and {} not woken: add a cloud wake target to start {}.",
+            names.join(", "),
+            if one { "has" } else { "have" },
+            if one { "was" } else { "were" },
+            if one { "it" } else { "them" },
+        )
+    })
 }
 
 /// The note for fire-and-forget cooks a mention or comment did not wake.

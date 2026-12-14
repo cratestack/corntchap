@@ -1486,8 +1486,8 @@ pub async fn wake_from(
     reason: &str,
     from: Option<Uuid>,
 ) -> Result<Value> {
-    let (name, owner): (String, Option<Uuid>) =
-        sqlx::query_as("select name, owner_id from principals where id = $1")
+    let (name, owner, runtime): (String, Option<Uuid>, Option<String>) =
+        sqlx::query_as("select name, owner_id, runtime from principals where id = $1")
             .bind(agent)
             .fetch_one(&mut *c)
             .await?;
@@ -1533,6 +1533,28 @@ pub async fn wake_from(
             return Ok(json!({"cook": name, "woken": false, "cloud": true, "uncovered": true}));
         }
     }
+    if !cloud && runtime.as_deref() == Some("cloud") {
+        let has_target: bool =
+            sqlx::query_scalar("select exists (select 1 from wake_targets where agent_id = $1)")
+                .bind(agent)
+                .fetch_one(&mut *c)
+                .await?;
+        if !has_target {
+            withheld(
+                c,
+                project,
+                (agent, &name),
+                task,
+                reason,
+                "no_target",
+                format!(
+                    "{name} was not woken ({reason}): it is a cloud cook with no wake target configured. Add a cloud wake target to start it."
+                ),
+            )
+            .await?;
+            return Ok(json!({"cook": name, "woken": false, "no_target": true}));
+        }
+    }
     let task_ref: Option<String> = match task {
         Some(t) => sqlx::query_scalar(
             "select pr.key || '-' || t.number from tasks t join projects pr on pr.id = t.project_id where t.id = $1",
@@ -1558,6 +1580,15 @@ pub async fn wake_from(
         None
     } else {
         stations::wake_fires(&mut *c, agent, stations::payload_fire(st.as_ref())).await?
+    };
+    let warning = if cloud {
+        None
+    } else if !has_lit_fire(&mut *c, owner, fires.as_deref()).await? {
+        Some("no_fire")
+    } else if st.is_none() {
+        Some("no_station")
+    } else {
+        None
     };
     let news = crate::pantry::news(&mut *c, agent, project).await?;
     let text = match news["count"].as_u64().unwrap_or(0) {
@@ -1623,7 +1654,54 @@ pub async fn wake_from(
     if cloud {
         out["cloud"] = json!(true);
     }
+    if let Some(w) = warning {
+        out["warning"] = json!(w);
+    }
     Ok(out)
+}
+
+/// Whether at least one fire that would receive a wake is currently lit (same 5-minute window
+/// as `stations.rs` and `workers.rs`).
+async fn has_lit_fire(
+    c: &mut PgConnection,
+    owner: Option<Uuid>,
+    fires: Option<&[Uuid]>,
+) -> Result<bool> {
+    match fires {
+        Some(ids) => {
+            if ids.is_empty() {
+                return Ok(false);
+            }
+            Ok(sqlx::query_scalar(
+                "select exists (
+                   select 1 from principals f
+                   where f.id = any($1) and f.kind = 'relay'
+                     and f.disabled_at is null
+                     and f.last_seen_at > now() - interval '5 minutes'
+                 )",
+            )
+            .bind(ids)
+            .fetch_one(c)
+            .await?)
+        }
+        None => {
+            let Some(owner) = owner else {
+                return Ok(false);
+            };
+            Ok(sqlx::query_scalar(
+                "select exists (
+                   select 1 from principals f
+                   where f.owner_id = $1 and f.kind = 'relay'
+                     and f.disabled_at is null
+                     and f.last_seen_at > now() - interval '5 minutes'
+                     and not exists (select 1 from workers w where w.fire_id = f.id)
+                 )",
+            )
+            .bind(owner)
+            .fetch_one(c)
+            .await?)
+        }
+    }
 }
 
 /// The restaurant did not wake a cook (`wake.withheld`): it says why, once in a while.
