@@ -1073,7 +1073,8 @@ impl Dispatcher {
                 )
                 .await;
             }
-            "webhook" | "github-comment" | "claude-routine" | "coder" | "devin" => {
+            "webhook" | "github-comment" | "claude-routine" | "coder" | "devin"
+            | "github-copilot" => {
                 let state = self.state.clone();
                 let (typ, config, agent, agent_id, target) = (
                     c.typ.clone(),
@@ -1127,7 +1128,9 @@ impl Dispatcher {
                         run.as_ref(),
                     )
                     .await;
-                    if let Err(f) = &res {
+                    if let Err(f) = &res
+                        && !f.withheld
+                    {
                         let _ = failed.send((target, agent_id, project, f.retry_after));
                     }
                     record_delivery(
@@ -1199,6 +1202,14 @@ async fn record_delivery(
             )
         }
         Err(f) => {
+            if f.withheld {
+                if let Some(r) = run
+                    && !r.reused
+                {
+                    let _ = crate::stations::drop_run(&mut *c, r.id).await;
+                }
+                return;
+            }
             if let Some(r) = run {
                 if f.retry_after.is_some() && !r.reused {
                     // told to wait: nothing was sent, so the station was never needed

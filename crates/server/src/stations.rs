@@ -752,6 +752,7 @@ pub fn safe_session_url(typ: &str, url: &str) -> Option<String> {
     let domain = match typ {
         "claude-routine" => "claude.ai",
         "devin" => "devin.ai",
+        "github-copilot" => "github.com",
         _ => return None,
     };
     let u = url::Url::parse(url.trim()).ok()?;

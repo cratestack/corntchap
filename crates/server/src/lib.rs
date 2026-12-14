@@ -8,6 +8,7 @@ pub mod code_tools;
 pub mod coder;
 pub mod connect;
 pub mod console;
+pub mod copilot;
 pub mod devin;
 pub mod error;
 pub mod files;

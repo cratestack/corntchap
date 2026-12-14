@@ -1415,7 +1415,7 @@ async fn list_wake_targets_q(
         // secrets in config are never echoed back
         "select jsonb_build_object('id', id, 'type', type, 'projects', projects, 'labels', labels,
             'fire', (select f.name from principals f where f.id = wake_targets.fire_id),
-            'config', (config - 'token' - 'headers' - 'secret') || coalesce((
+            'config', (config - 'token' - 'access_token' - 'refresh_token' - 'headers' - 'secret') || coalesce((
                 select jsonb_build_object('session_url', r.session_url) from coder_runs r
                 where r.target_id = wake_targets.id and r.session_url is not null
                 order by r.updated_at desc limit 1), '{}'::jsonb))
