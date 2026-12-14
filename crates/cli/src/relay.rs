@@ -2021,21 +2021,26 @@ mod tests {
 
     #[test]
     fn install_prefers_the_path_entry_that_survives_upgrades() {
-        let cellar =
-            Path::new("/home/linuxbrew/.linuxbrew/Cellar/corntchap-cli/0.2.0/bin/corntchap-cli");
-        let link = "/home/linuxbrew/.linuxbrew/bin/corntchap-cli";
-        let path = std::env::join_paths(["relative", "/usr/bin", "/home/linuxbrew/.linuxbrew/bin"])
-            .unwrap();
-        let slash = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
+        // `/usr/bin` is not absolute on Windows: root the paths at a drive there so every OS runs this
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let at = |p: &str| PathBuf::from(format!("{root}{p}"));
+        let cellar = at("/home/linuxbrew/.linuxbrew/Cellar/corntchap-cli/0.2.0/bin/corntchap-cli");
+        let link = format!("{root}/home/linuxbrew/.linuxbrew/bin/corntchap-cli");
+        let path = std::env::join_paths([
+            PathBuf::from("relative"),
+            at("/usr/bin"),
+            at("/home/linuxbrew/.linuxbrew/bin"),
+        ])
+        .unwrap();
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
         // Homebrew's bin/ link leads to the Cellar binary: write the link, not the versioned path
-        let brew =
-            |a: &Path, b: &Path| a.to_string_lossy().replace('\\', "/") == link && b == cellar;
-        assert_eq!(slash(service_exe(cellar, Some(&path), &brew)), link);
+        let brew = |a: &Path, b: &Path| slash(a) == link && b == cellar;
+        assert_eq!(slash(&service_exe(&cellar, Some(&path), &brew)), link);
         // a corntchap-cli on PATH that is another binary is not used, nor is a relative directory
-        assert_eq!(service_exe(cellar, Some(&path), &|_, _| false), cellar);
-        assert_eq!(service_exe(cellar, None, &brew), cellar);
+        assert_eq!(service_exe(&cellar, Some(&path), &|_, _| false), cellar);
+        assert_eq!(service_exe(&cellar, None, &brew), cellar);
         let rel = std::env::join_paths(["relative"]).unwrap();
-        assert_eq!(service_exe(cellar, Some(&rel), &|_, _| true), cellar);
+        assert_eq!(service_exe(&cellar, Some(&rel), &|_, _| true), cellar);
     }
 
     #[test]
